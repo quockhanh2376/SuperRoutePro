@@ -44,6 +44,12 @@ ${label_prefix}_wait_done:
 nsis_hook_done:
 !macroend
 
+!macro NSIS_HOOK_POSTINSTALL
+  ; Hand the installer's elevation to the first app launch: the broker waits a few minutes
+  ; for the installed app to claim one Repair Mode session, then exits.
+  Exec '"$INSTDIR\SuperRouteRepairBroker.exe" --handoff'
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   ; Stop the repair broker and remove the route service before deleting installed binaries.
   !insertmacro STOP_REPAIR_AND_ROUTE_SERVICE preuninstall

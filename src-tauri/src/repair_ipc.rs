@@ -377,6 +377,37 @@ pub fn complete_unlock_request(request: UnlockRepairSessionRequest) -> UnlockRep
     }
 }
 
+/// Claims the elevated broker the installer left waiting, if there is one.
+pub fn claim_install_handoff(
+    app_instance_id: &str,
+    connection_id: &str,
+) -> Option<RepairSessionStatus> {
+    let handoff = crate::repair_handoff::read_fresh_handoff()?;
+    let request = UnlockRepairSessionRequest {
+        app_instance_id: app_instance_id.to_string(),
+        connection_id: connection_id.to_string(),
+        nonce: handoff.token,
+        port: handoff.port,
+        parent_process_id: std::process::id(),
+    };
+    let host = RepairHostConnection {
+        port: request.port,
+        auth_token: request.nonce.clone(),
+        connection_id: request.connection_id.clone(),
+    };
+    match send_request_to_host(&host, RepairServiceRequest::UnlockRepairSession(request.clone())) {
+        Ok(RepairServiceResponse::UnlockRepairSession(response)) if response.unlocked => {}
+        _ => return None,
+    }
+
+    session_manager()
+        .lock()
+        .expect("repair session manager mutex should not be poisoned")
+        .unlock(app_instance_id.to_string(), connection_id.to_string());
+    remember_host(&request);
+    Some(get_repair_session_status())
+}
+
 pub fn lock_repair_mode() -> RepairSessionStatus {
     if let Some(host) = current_host() {
         let _ = send_request_to_host(&host, RepairServiceRequest::LockRepairSession);

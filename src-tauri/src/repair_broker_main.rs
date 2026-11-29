@@ -4,9 +4,12 @@
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const BROKER_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// The app installed next to the broker; only it may claim an installer handoff.
+const APP_EXECUTABLE_NAME: &str = "SuperRoute.exe";
 
 use super_route_pro_lib::repair_actions::{
     clear_profile_caches_blocking, remove_appx_for_target_blocking, run_machine_action_blocking,
@@ -14,7 +17,7 @@ use super_route_pro_lib::repair_actions::{
 use super_route_pro_lib::repair_ipc::{decode_message, encode_message};
 use super_route_pro_lib::repair_protocol::{
     RepairCommandResult, RepairIpcRequest, RepairIpcResponse, RepairServiceHealth,
-    RepairServiceRequest, RepairServiceResponse,
+    RepairServiceRequest, RepairServiceResponse, UnlockRepairSessionResponse,
 };
 use super_route_pro_lib::repair_session::RepairSessionManager;
 
@@ -28,11 +31,14 @@ fn main() {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        return Err("Usage: SuperRouteRepairBroker --serve <port> <auth-token> <app-instance-id> <connection-id> <parent-process-id>".to_string());
+        return Err("Usage: SuperRouteRepairBroker --serve <port> <auth-token> <app-instance-id> <connection-id> <parent-process-id> | --handoff".to_string());
     };
 
+    if mode == "--handoff" {
+        return run_handoff();
+    }
     if mode != "--serve" {
-        return Err("Repair broker only supports --serve mode.".to_string());
+        return Err("Repair broker only supports --serve and --handoff modes.".to_string());
     }
 
     let port = args
@@ -65,13 +71,78 @@ fn run() -> Result<(), String> {
     let mut session_manager = RepairSessionManager::new();
     session_manager.unlock(app_instance_id, connection_id);
 
+    serve(listener, port, &auth_token, session_manager, Some(parent_process), None)
+}
+
+/// Installer mode: wait for the freshly installed app to claim this elevated session once.
+fn run_handoff() -> Result<(), String> {
+    use super_route_pro_lib::repair_handoff::{
+        remove_handoff, write_handoff, RepairHandoff, HANDOFF_TTL,
+    };
+
+    let app_image = std::env::current_exe()
+        .map_err(|err| format!("Unable to locate the repair broker executable: {err}"))?
+        .with_file_name(APP_EXECUTABLE_NAME);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|err| format!("Unable to bind the handoff repair host: {err}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("Unable to set repair host listener to non-blocking mode: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("Unable to read the handoff repair host port: {err}"))?
+        .port();
+    let auth_token = super_route_pro_lib::repair_session::generate_unlock_nonce();
+    write_handoff(&RepairHandoff::new(port, auth_token.clone()))?;
+
+    let result = serve(
+        listener,
+        port,
+        &auth_token,
+        RepairSessionManager::new(),
+        None,
+        Some(PendingHandoff {
+            app_image,
+            deadline: Instant::now() + HANDOFF_TTL,
+        }),
+    );
+    remove_handoff();
+    result
+}
+
+struct PendingHandoff {
+    app_image: PathBuf,
+    deadline: Instant,
+}
+
+/// Serve until the owning app exits, the session expires, or an unclaimed handoff times out.
+/// `parent_process` is `None` only while a handoff is still waiting for its claim.
+fn serve(
+    listener: TcpListener,
+    port: u16,
+    auth_token: &str,
+    mut session_manager: RepairSessionManager,
+    mut parent_process: Option<ParentProcessMonitor>,
+    handoff: Option<PendingHandoff>,
+) -> Result<(), String> {
+    use super_route_pro_lib::repair_handoff::{
+        is_installed_app_image, process_image_path, remove_handoff, tcp_peer_process_id,
+    };
+
+    let mut owner_process_id: Option<u32> = None;
     let mut should_exit = false;
     while !should_exit {
-        let (mut stream, _) = match listener.accept() {
+        let (mut stream, peer) = match listener.accept() {
             Ok(connection) => connection,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                // Exit when the app is gone or the session hit its time limit.
-                if !parent_process.is_running() || session_manager.status().locked {
+                let finished = match &parent_process {
+                    // Exit when the app is gone or the session hit its time limit.
+                    Some(parent) => !parent.is_running() || session_manager.status().locked,
+                    None => handoff
+                        .as_ref()
+                        .is_none_or(|pending| Instant::now() >= pending.deadline),
+                };
+                if finished {
                     session_manager.lock();
                     break;
                 }
@@ -83,9 +154,40 @@ fn run() -> Result<(), String> {
             }
         };
 
+        if let Some(pending) = &handoff {
+            // The handoff token sat in a readable file, so the peer process is the real check:
+            // only the installed app may claim, and afterwards only that same process may talk.
+            let peer_process_id = tcp_peer_process_id(peer.port(), port);
+            if parent_process.is_some() {
+                if peer_process_id != owner_process_id {
+                    continue;
+                }
+            } else {
+                let Some(process_id) = peer_process_id.filter(|process_id| {
+                    process_image_path(*process_id)
+                        .is_some_and(|image| is_installed_app_image(&image, &pending.app_image))
+                }) else {
+                    continue;
+                };
+                let Ok(monitor) = ParentProcessMonitor::attach(process_id) else {
+                    continue;
+                };
+                match handle_handoff_claim(&mut stream, auth_token, &mut session_manager) {
+                    Ok(true) => {
+                        parent_process = Some(monitor);
+                        owner_process_id = Some(process_id);
+                        remove_handoff();
+                    }
+                    Ok(false) => {}
+                    Err(err) => eprintln!("Repair host handoff warning: {err}"),
+                }
+                continue;
+            }
+        }
+
         if let Err(err) = handle_connection(
             &mut stream,
-            &auth_token,
+            auth_token,
             &mut session_manager,
             port,
             &mut should_exit,
@@ -97,6 +199,40 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Answers the first request of a handoff; true when it unlocked the session for the caller.
+fn handle_handoff_claim(
+    stream: &mut TcpStream,
+    auth_token: &str,
+    session_manager: &mut RepairSessionManager,
+) -> Result<bool, String> {
+    prepare_stream(stream)?;
+    let request = read_request(stream)?;
+    let (claimed, response) = match request.request {
+        RepairServiceRequest::UnlockRepairSession(claim) if request.auth_token == auth_token => {
+            session_manager.unlock(claim.app_instance_id, claim.connection_id);
+            (
+                true,
+                RepairServiceResponse::UnlockRepairSession(UnlockRepairSessionResponse {
+                    unlocked: true,
+                    detail: None,
+                }),
+            )
+        }
+        other => (false, unauthorized_response(&other)),
+    };
+    write_response(stream, response)?;
+    Ok(claimed)
+}
+
+fn prepare_stream(stream: &mut TcpStream) -> Result<(), String> {
+    stream
+        .set_nonblocking(false)
+        .map_err(|err| format!("Unable to set repair host stream to blocking mode: {err}"))?;
+    let _ = stream.set_read_timeout(Some(BROKER_STREAM_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(BROKER_STREAM_IO_TIMEOUT));
+    Ok(())
+}
+
 fn handle_connection(
     stream: &mut TcpStream,
     auth_token: &str,
@@ -104,11 +240,7 @@ fn handle_connection(
     port: u16,
     should_exit: &mut bool,
 ) -> Result<(), String> {
-    stream
-        .set_nonblocking(false)
-        .map_err(|err| format!("Unable to set repair host stream to blocking mode: {err}"))?;
-    let _ = stream.set_read_timeout(Some(BROKER_STREAM_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(BROKER_STREAM_IO_TIMEOUT));
+    prepare_stream(stream)?;
 
     let request = read_request(stream)?;
     let response = if request.auth_token != auth_token {
@@ -116,7 +248,10 @@ fn handle_connection(
     } else {
         handle_request(session_manager, port, request.request, should_exit)
     };
+    write_response(stream, response)
+}
 
+fn write_response(stream: &mut TcpStream, response: RepairServiceResponse) -> Result<(), String> {
     let framed = encode_message(&RepairIpcResponse { response })?;
     stream
         .write_all(&framed)
@@ -332,6 +467,45 @@ mod tests {
             !monitor.is_running(),
             "the broker should self-terminate once the launching app process has exited"
         );
+    }
+
+    #[test]
+    fn handoff_claim_unlocks_only_with_the_token_and_an_unlock_request() {
+        use super::handle_handoff_claim;
+        use super_route_pro_lib::repair_protocol::UnlockRepairSessionRequest;
+
+        let attempt = |auth_token: &str, unlock: bool| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener should bind");
+            let port = listener.local_addr().expect("listener address").port();
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("client connects");
+            let request = RepairIpcRequest {
+                auth_token: auth_token.to_string(),
+                request: if unlock {
+                    RepairServiceRequest::UnlockRepairSession(UnlockRepairSessionRequest {
+                        app_instance_id: "app-1".to_string(),
+                        connection_id: "conn-1".to_string(),
+                        nonce: auth_token.to_string(),
+                        port,
+                        parent_process_id: std::process::id(),
+                    })
+                } else {
+                    RepairServiceRequest::GetServiceHealth
+                },
+            };
+            client
+                .write_all(&encode_message(&request).expect("request should encode"))
+                .expect("request should write");
+
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            let mut session_manager = RepairSessionManager::new();
+            let claimed = handle_handoff_claim(&mut stream, "handoff-token", &mut session_manager)
+                .expect("claim should be answered");
+            (claimed, session_manager.status().locked)
+        };
+
+        assert_eq!(attempt("handoff-token", true), (true, false));
+        assert_eq!(attempt("wrong-token", true), (false, true));
+        assert_eq!(attempt("handoff-token", false), (false, true));
     }
 
     #[test]

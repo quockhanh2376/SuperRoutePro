@@ -12,6 +12,7 @@ mod privilege;
 pub mod process_exec;
 pub mod repair_actions;
 mod repair_commands;
+pub mod repair_handoff;
 pub mod repair_ipc;
 pub mod repair_protocol;
 pub mod repair_session;

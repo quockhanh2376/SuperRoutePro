@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 static NEXT_UNLOCK_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "windows")]
-fn generate_unlock_nonce() -> String {
+pub fn generate_unlock_nonce() -> String {
     use std::fmt::Write;
     use windows_sys::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
@@ -37,7 +37,7 @@ fn generate_unlock_nonce() -> String {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn generate_unlock_nonce() -> String {
+pub fn generate_unlock_nonce() -> String {
     format!(
         "unlock-{}",
         NEXT_UNLOCK_NONCE.fetch_add(1, Ordering::Relaxed)

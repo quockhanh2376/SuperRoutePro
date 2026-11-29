@@ -5,6 +5,30 @@ Update it after each meaningful work session so the team and NotebookLM stay ali
 
 --------------------------------------------------------------------------------
 
+## 2026-11-29 - Release v10.2.3: Repair Mode Unlocks Itself Once After Install
+
+**Goals**
+- A technician installs the app on a standard user's machine and enters admin credentials once, in the installer's UAC prompt. The app should open already unlocked instead of asking for UAC a second time.
+
+**Done**
+- `src-tauri/installer-hooks.nsh`: `NSIS_HOOK_POSTINSTALL` starts `SuperRouteRepairBroker.exe --handoff` with the installer's elevation.
+- `src-tauri/src/repair_broker_main.rs`: `--handoff` mode binds a random localhost port, writes the port and a one-time token to `%ProgramData%\SuperRoutePro\repair-handoff.json`, and waits up to 5 minutes (`HANDOFF_TTL`) for a claim. Unclaimed, it removes the file and exits.
+- `src-tauri/src/repair_handoff.rs` (new): handoff file read/write, TCP peer process lookup (`GetExtendedTcpTable`) and process image path lookup.
+- `src-tauri/src/repair_ipc.rs`, `src-tauri/src/repair_commands.rs`: `auto_unlock_repair_mode` first tries `claim_install_handoff`; on success the app is unlocked and talks to that broker like after a normal UAC unlock.
+
+**Notes And Decisions**
+- The handoff file is readable by any local user, so the token is not the protection. The broker only accepts a claim whose TCP peer is `SuperRoute.exe` in its own install directory, and after the claim only that same process may send requests.
+- The 1-hour limit starts at the claim. Lock, closing the app, or the limit ends the session as before.
+- If the installer finishes and the technician does not open the app, whoever opens it within 5 minutes gets the unlocked session.
+- Updates run the same installer, so an update also triggers one handoff.
+
+**Verification**
+- `npm run check`
+- New tests: handoff freshness, install-path match, TCP peer lookup (`repair_handoff`), claim accepted only with the token and an unlock request (`repair_broker_main`), installer hook present (`installer_packaging`).
+- Locally built installer tested by the owner on a machine: app opened unlocked after install.
+
+--------------------------------------------------------------------------------
+
 ## 2026-11-29 - Release v10.2.2: 1-Hour Repair Mode Limit With Countdown, Network-Aware Persist Startup
 
 **Goals**

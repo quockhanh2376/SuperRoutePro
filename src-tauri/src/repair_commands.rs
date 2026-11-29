@@ -78,6 +78,12 @@ pub(crate) async fn auto_unlock_repair_mode(
     connection_id: String,
 ) -> Result<RepairSessionStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Right after an install, the installer's elevated broker is waiting to be claimed.
+        if let Some(status) =
+            crate::repair_ipc::claim_install_handoff(&app_instance_id, &connection_id)
+        {
+            return Ok(status);
+        }
         match resolve_auto_unlock_strategy(current_privilege_context()?) {
             AutoUnlockStrategy::UnlockLocalSession => {
                 auto_unlock_local_session(&app_instance_id, &connection_id)

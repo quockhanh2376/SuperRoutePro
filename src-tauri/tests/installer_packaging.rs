@@ -71,8 +71,13 @@ fn installer_packaging_bundles_required_sidecars() {
     );
 
     assert!(
-        !installer_hooks.contains("NSIS_HOOK_POSTINSTALL"),
-        "installer hooks should no longer try to install a placeholder Windows service"
+        installer_hooks.contains("NSIS_HOOK_POSTINSTALL")
+            && installer_hooks.contains("SuperRouteRepairBroker.exe\" --handoff"),
+        "the installer should start the repair broker in handoff mode so the first app launch is unlocked"
+    );
+    assert!(
+        !installer_hooks.contains("sc.exe\" create"),
+        "installer hooks should not install a placeholder Windows service"
     );
     assert!(
         installer_hooks.contains("NSIS_HOOK_PREUNINSTALL"),
