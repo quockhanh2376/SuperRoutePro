@@ -1,4 +1,4 @@
-use crate::network_snapshot::{get_routing_table_blocking_with_adapters, RouteEntry};
+use crate::network_snapshot::{get_routing_table_blocking, RouteEntry};
 use crate::route_apply;
 use crate::route_persist::{CustomRoute, PersistConfig};
 use crate::win32_net::NativeNic;
@@ -9,7 +9,7 @@ pub const ROUTE_MONITOR_CONFIRMATION_PASSES: u8 = 2;
 
 pub fn inspect_config_drift(config: &PersistConfig) -> Result<Option<String>, String> {
     let adapters = crate::win32_net::enumerate_adapters()?;
-    let routes = get_routing_table_blocking_with_adapters(&adapters)?;
+    let routes = get_routing_table_blocking()?;
     build_drift_signature(config, &routes, &adapters)
 }
 

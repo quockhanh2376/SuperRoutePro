@@ -1,13 +1,19 @@
-//! Native network adapter enumeration using `netsh` and `getmac`.
-//! Replaces PowerShell Get-NetAdapter and Get-WmiObject Win32_NetworkAdapterConfiguration.
-//!
-//! Uses netsh (always available on Windows) instead of wmic (deprecated/removed in Windows 11).
+//! Native network adapter and route enumeration through the Windows IP Helper API
+//! (`GetAdaptersAddresses`, `GetIpForwardTable2`). No child processes, no output parsing.
 
-use crate::process_exec::run_hidden_stdout_blocking;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_INET};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeNic {
@@ -20,18 +26,21 @@ pub struct NativeNic {
     pub oper_status_up: bool,
 }
 
+/// One active IPv4 route. `metric` is the effective metric (route + interface),
+/// the same number `route print` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRoute {
+    pub destination: Ipv4Addr,
+    pub prefix_length: u8,
+    pub next_hop: Ipv4Addr,
+    pub metric: u32,
+    pub interface_index: u32,
+}
+
 #[derive(Debug, Clone)]
 struct CachedAdapterSnapshot {
     captured_at: Instant,
     adapters: Vec<NativeNic>,
-    enriched_with_getmac: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GetmacMetadata {
-    connection_name: String,
-    description: String,
-    mac_address: String,
 }
 
 const ADAPTER_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -55,27 +64,23 @@ pub fn is_valid_ipv4_address(value: &str) -> bool {
     !address.is_unspecified() && !(octets[0] == 169 && octets[1] == 254)
 }
 
-fn cache_adapters(adapters: &[NativeNic], enriched_with_getmac: bool) {
+fn cache_adapters(adapters: &[NativeNic]) {
     let mut cache = adapter_cache()
         .lock()
         .expect("adapter cache mutex should not be poisoned");
     *cache = Some(CachedAdapterSnapshot {
         captured_at: Instant::now(),
         adapters: adapters.to_vec(),
-        enriched_with_getmac,
     });
 }
 
-fn recent_cached_adapters(require_getmac_enrichment: bool) -> Option<Vec<NativeNic>> {
+fn recent_cached_adapters() -> Option<Vec<NativeNic>> {
     let mut cache = adapter_cache()
         .lock()
         .expect("adapter cache mutex should not be poisoned");
     let snapshot = cache.as_ref()?;
     if snapshot.captured_at.elapsed() > ADAPTER_CACHE_TTL {
         *cache = None;
-        return None;
-    }
-    if require_getmac_enrichment && !snapshot.enriched_with_getmac {
         return None;
     }
     Some(snapshot.adapters.clone())
@@ -88,239 +93,178 @@ pub fn invalidate_adapter_cache() {
     *cache = None;
 }
 
-fn parse_getmac_metadata(output: &str) -> Vec<GetmacMetadata> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-
-            let fields = parse_csv_line(trimmed);
-            if fields.len() < 3 {
-                return None;
-            }
-
-            Some(GetmacMetadata {
-                connection_name: fields[0].clone(),
-                description: fields[1].clone(),
-                mac_address: fields[2].clone(),
-            })
-        })
-        .collect()
+/// Reads the IPv4 address out of a `SOCKADDR`/`SOCKADDR_INET`; both start with
+/// `sockaddr_in` (family: u16, port: u16, addr: 4 bytes in network order).
+unsafe fn ipv4_from_sockaddr(sockaddr: *const SOCKADDR) -> Option<Ipv4Addr> {
+    if sockaddr.is_null() || (*sockaddr).sa_family != AF_INET {
+        return None;
+    }
+    let octets = std::ptr::read_unaligned((sockaddr as *const u8).add(4) as *const [u8; 4]);
+    Some(Ipv4Addr::from(octets))
 }
 
-fn apply_getmac_metadata_to_adapters(adapters: &mut [NativeNic], metadata: &[GetmacMetadata]) {
-    for entry in metadata {
-        if let Some(nic) = adapters
-            .iter_mut()
-            .find(|adapter| adapter.friendly_name == entry.connection_name)
-        {
-            nic.mac_address = entry.mac_address.clone();
-            if !entry.description.is_empty() && entry.description != "N/A" {
-                nic.description = entry.description.clone();
-            }
-        }
+unsafe fn string_from_pwstr(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
     }
+    let mut length = 0;
+    while *text.add(length) != 0 {
+        length += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
 }
 
-fn enrich_adapters_with_getmac(adapters: &mut [NativeNic]) {
-    if let Ok(mac_text) = run_hidden_stdout_blocking("getmac", &["/fo", "csv", "/v", "/nh"]) {
-        let metadata = parse_getmac_metadata(&mac_text);
-        apply_getmac_metadata_to_adapters(adapters, &metadata);
-    }
+fn format_mac_address(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
-fn enumerate_adapters_inner(include_getmac_metadata: bool) -> Result<Vec<NativeNic>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        // Step 1: Get interface list with Idx, Name, State
-        //   "Idx  Met  MTU  State  Name"
-        let iface_text =
-            run_hidden_stdout_blocking("netsh", &["interface", "ipv4", "show", "interfaces"])?;
-        let mut adapters: Vec<NativeNic> = Vec::new();
+fn enumerate_adapters_inner() -> Result<Vec<NativeNic>, String> {
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    // u64 elements keep the buffer aligned for IP_ADAPTER_ADDRESSES_LH.
+    let mut buffer: Vec<u64> = Vec::new();
 
-        for line in iface_text.lines() {
-            // skip header + separator + empty
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("---") || trimmed.starts_with("Idx") {
-                continue;
-            }
-
-            // Format:  "  7          30        1500  connected     Wi-Fi"
-            // Columns: Idx  Met  MTU  State  Name (name can have spaces)
-            let cols: Vec<&str> = trimmed.split_whitespace().collect();
-            if cols.len() < 5 {
-                continue;
-            }
-
-            let idx: u32 = match cols[0].parse() {
-                Ok(v) => v,
-                Err(_) => continue, // Not a data row
-            };
-            let state = cols[3];
-            // Name is everything from cols[4] onward (handles multi-word names)
-            let name = cols[4..].join(" ");
-
-            adapters.push(NativeNic {
-                interface_index: idx,
-                description: name.clone(),
-                mac_address: String::new(),
-                friendly_name: name,
-                ip_addresses: Vec::new(),
-                gateways: Vec::new(),
-                oper_status_up: state == "connected",
-            });
+    let mut status = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..4 {
+        buffer.resize((size as usize).div_ceil(8), 0);
+        status = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+        if status != ERROR_BUFFER_OVERFLOW {
+            break;
         }
-
-        // Step 2: Get IP addresses and gateways from "netsh interface ipv4 show addresses"
-        let addr_text =
-            run_hidden_stdout_blocking("netsh", &["interface", "ipv4", "show", "addresses"])?;
-        let mut current_name = String::new();
-
-        for line in addr_text.lines() {
-            let trimmed = line.trim();
-
-            // "Configuration for interface "Wi-Fi""
-            if let Some(start) = trimmed.find("\"") {
-                if let Some(end) = trimmed.rfind("\"") {
-                    if end > start {
-                        current_name = trimmed[start + 1..end].to_string();
-                    }
-                }
-                continue;
-            }
-
-            if current_name.is_empty() {
-                continue;
-            }
-
-            // "IP Address:   192.168.1.148"
-            if trimmed.starts_with("IP Address:") {
-                let ip = trimmed.trim_start_matches("IP Address:").trim().to_string();
-                if !ip.is_empty() {
-                    if let Some(nic) = adapters
-                        .iter_mut()
-                        .find(|a| a.friendly_name == current_name)
-                    {
-                        nic.ip_addresses.push(ip);
-                    }
-                }
-            }
-
-            // "Default Gateway:   192.168.1.1"
-            if trimmed.starts_with("Default Gateway:") {
-                let gw = trimmed
-                    .trim_start_matches("Default Gateway:")
-                    .trim()
-                    .to_string();
-                if !gw.is_empty() {
-                    if let Some(nic) = adapters
-                        .iter_mut()
-                        .find(|a| a.friendly_name == current_name)
-                    {
-                        nic.gateways.push(gw);
-                    }
-                }
-            }
-        }
-
-        if include_getmac_metadata {
-            // Reuse the fresh basic enumeration and only layer getmac metadata on top.
-            // This keeps the startup snapshot fast while allowing later enrich flows to
-            // avoid repeating the netsh passes.
-            enrich_adapters_with_getmac(&mut adapters);
-        }
-
-        Ok(adapters)
+    }
+    if status != NO_ERROR {
+        return Err(format!("GetAdaptersAddresses failed with error {status}"));
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        Err("NIC enumeration only supported on Windows".to_string())
-    }
-}
+    let mut adapters = Vec::new();
+    let mut current = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !current.is_null() {
+        // SAFETY: `current` walks the linked list the API wrote into `buffer`, which outlives the loop.
+        let adapter = unsafe { &*current };
+        current = adapter.Next;
 
-/// Enumerate network adapters using netsh only.
-/// Faster than the full variant because it skips the expensive `getmac` enrichment pass.
-pub fn enumerate_adapters_basic() -> Result<Vec<NativeNic>, String> {
-    if let Some(cached) = recent_cached_adapters(false) {
-        return Ok(cached);
+        let interface_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        if interface_index == 0 {
+            // IPv4 is not bound to this adapter.
+            continue;
+        }
+
+        let mut ip_addresses = Vec::new();
+        let mut unicast = adapter.FirstUnicastAddress;
+        while !unicast.is_null() {
+            let entry = unsafe { &*unicast };
+            if let Some(ip) = unsafe { ipv4_from_sockaddr(entry.Address.lpSockaddr) } {
+                ip_addresses.push(ip.to_string());
+            }
+            unicast = entry.Next;
+        }
+
+        let mut gateways = Vec::new();
+        let mut gateway = adapter.FirstGatewayAddress;
+        while !gateway.is_null() {
+            let entry = unsafe { &*gateway };
+            if let Some(ip) = unsafe { ipv4_from_sockaddr(entry.Address.lpSockaddr) } {
+                gateways.push(ip.to_string());
+            }
+            gateway = entry.Next;
+        }
+
+        let mac_length = (adapter.PhysicalAddressLength as usize).min(adapter.PhysicalAddress.len());
+        adapters.push(NativeNic {
+            interface_index,
+            description: unsafe { string_from_pwstr(adapter.Description) },
+            mac_address: format_mac_address(&adapter.PhysicalAddress[..mac_length]),
+            friendly_name: unsafe { string_from_pwstr(adapter.FriendlyName) },
+            ip_addresses,
+            gateways,
+            oper_status_up: adapter.OperStatus == IfOperStatusUp,
+        });
     }
 
-    let adapters = enumerate_adapters_inner(false)?;
-    cache_adapters(&adapters, false);
     Ok(adapters)
 }
 
-/// Enumerate adapters for UI snapshots.
-/// Prefers a fresh enriched cache when available so the UI does not regress from
-/// stable adapter descriptions back to friendly aliases like "Ethernet 2".
-pub fn enumerate_adapters_for_snapshot() -> Result<Vec<NativeNic>, String> {
-    if let Some(cached) = recent_cached_adapters(true) {
-        return Ok(cached);
-    }
-
-    enumerate_adapters_basic()
-}
-
-/// Enumerate network adapters using netsh plus getmac enrichment (works on all Windows 10/11).
+/// Enumerate network adapters (description, MAC, IPv4 addresses, gateways, link state).
 pub fn enumerate_adapters() -> Result<Vec<NativeNic>, String> {
-    if let Some(cached) = recent_cached_adapters(true) {
+    if let Some(cached) = recent_cached_adapters() {
         return Ok(cached);
     }
 
-    let mut adapters = if let Some(cached_basic) = recent_cached_adapters(false) {
-        cached_basic
-    } else {
-        enumerate_adapters_basic()?
-    };
-    enrich_adapters_with_getmac(&mut adapters);
-    cache_adapters(&adapters, true);
+    let adapters = enumerate_adapters_inner()?;
+    cache_adapters(&adapters);
     Ok(adapters)
 }
 
-/// Simple CSV line parser handling quoted fields.
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+/// Interface metric, or `None` when the interface is disconnected or gone.
+fn connected_ipv4_interface_metric(interface_index: u32) -> Option<u32> {
+    let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    row.Family = AF_INET;
+    row.InterfaceIndex = interface_index;
+    (unsafe { GetIpInterfaceEntry(&mut row) } == NO_ERROR && row.Connected != 0)
+        .then_some(row.Metric)
+}
 
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes {
-                    // Check for escaped quote ""
-                    if chars.peek() == Some(&'"') {
-                        current.push('"');
-                        chars.next();
-                    } else {
-                        in_quotes = false;
-                    }
-                } else {
-                    in_quotes = true;
-                }
-            }
-            ',' if !in_quotes => {
-                fields.push(current.trim().to_string());
-                current = String::new();
-            }
-            _ => {
-                current.push(ch);
-            }
-        }
+/// Read the active IPv4 routing table, in the order the system returns it.
+/// Routes on disconnected interfaces are left out, as `route print` does.
+pub fn read_ipv4_routes() -> Result<Vec<NativeRoute>, String> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if status != NO_ERROR || table.is_null() {
+        return Err(format!("GetIpForwardTable2 failed with error {status}"));
     }
-    fields.push(current.trim().to_string());
-    fields
+
+    // SAFETY: on success the table holds `NumEntries` rows and stays valid until FreeMibTable.
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+    let mut interface_metrics: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut routes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let destination = &row.DestinationPrefix.Prefix as *const SOCKADDR_INET as *const SOCKADDR;
+        let next_hop = &row.NextHop as *const SOCKADDR_INET as *const SOCKADDR;
+        let Some(destination) = (unsafe { ipv4_from_sockaddr(destination) }) else {
+            continue;
+        };
+        let Some(interface_metric) = *interface_metrics
+            .entry(row.InterfaceIndex)
+            .or_insert_with(|| connected_ipv4_interface_metric(row.InterfaceIndex))
+        else {
+            continue;
+        };
+
+        routes.push(NativeRoute {
+            destination,
+            prefix_length: row.DestinationPrefix.PrefixLength,
+            next_hop: unsafe { ipv4_from_sockaddr(next_hop) }.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            metric: row.Metric.saturating_add(interface_metric),
+            interface_index: row.InterfaceIndex,
+        });
+    }
+    unsafe { FreeMibTable(table as *const _) };
+
+    Ok(routes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_getmac_metadata_to_adapters, cache_adapters, invalidate_adapter_cache,
-        is_valid_ipv4_address, parse_getmac_metadata, recent_cached_adapters, NativeNic,
+        cache_adapters, enumerate_adapters_inner, format_mac_address, invalidate_adapter_cache,
+        is_valid_ipv4_address, read_ipv4_routes, recent_cached_adapters, NativeNic,
     };
 
     #[test]
@@ -333,36 +277,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_getmac_metadata_reads_connection_name_description_and_mac() {
-        let metadata = parse_getmac_metadata(
-            r#""Wi-Fi","Intel(R) Wi-Fi 6 AX201 160MHz","AA-BB-CC-DD-EE-FF","\Device\Tcpip_{GUID}""#,
+    fn format_mac_address_uses_uppercase_dash_separated_hex() {
+        assert_eq!(
+            format_mac_address(&[0xaa, 0xbb, 0x0c, 0xdd, 0xee, 0xff]),
+            "AA-BB-0C-DD-EE-FF"
         );
-
-        assert_eq!(metadata.len(), 1);
-        assert_eq!(metadata[0].connection_name, "Wi-Fi");
-        assert_eq!(metadata[0].description, "Intel(R) Wi-Fi 6 AX201 160MHz");
-        assert_eq!(metadata[0].mac_address, "AA-BB-CC-DD-EE-FF");
+        assert_eq!(format_mac_address(&[]), "");
     }
 
     #[test]
-    fn apply_getmac_metadata_updates_cached_basic_adapters_without_reenumerating_netsh() {
-        let mut adapters = vec![NativeNic {
-            interface_index: 7,
-            description: "Wi-Fi".to_string(),
-            mac_address: String::new(),
-            friendly_name: "Wi-Fi".to_string(),
-            ip_addresses: vec!["192.168.1.25".to_string()],
-            gateways: vec!["192.168.1.1".to_string()],
-            oper_status_up: true,
-        }];
-        let metadata = parse_getmac_metadata(
-            r#""Wi-Fi","Intel(R) Wi-Fi 6 AX201 160MHz","AA-BB-CC-DD-EE-FF","\Device\Tcpip_{GUID}""#,
-        );
+    fn native_enumeration_returns_loopback_adapter_and_loopback_route() {
+        let adapters = enumerate_adapters_inner().expect("adapter enumeration should succeed");
+        let loopback = adapters
+            .iter()
+            .find(|nic| nic.ip_addresses.iter().any(|ip| ip == "127.0.0.1"))
+            .expect("loopback adapter should be listed");
+        assert!(loopback.oper_status_up);
+        assert!(!loopback.friendly_name.is_empty());
 
-        apply_getmac_metadata_to_adapters(&mut adapters, &metadata);
-
-        assert_eq!(adapters[0].description, "Intel(R) Wi-Fi 6 AX201 160MHz");
-        assert_eq!(adapters[0].mac_address, "AA-BB-CC-DD-EE-FF");
+        let routes = read_ipv4_routes().expect("route table read should succeed");
+        assert!(routes.iter().any(|route| {
+            route.destination.octets() == [127, 0, 0, 0]
+                && route.prefix_length == 8
+                && route.interface_index == loopback.interface_index
+        }));
     }
 
     #[test]
@@ -377,11 +315,11 @@ mod tests {
             oper_status_up: true,
         }];
 
-        cache_adapters(&adapters, true);
-        assert!(recent_cached_adapters(true).is_some());
+        cache_adapters(&adapters);
+        assert!(recent_cached_adapters().is_some());
 
         invalidate_adapter_cache();
 
-        assert!(recent_cached_adapters(false).is_none());
+        assert!(recent_cached_adapters().is_none());
     }
 }

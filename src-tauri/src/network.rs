@@ -205,8 +205,7 @@ fn is_on_link_gateway(gateway: &str) -> bool {
 }
 
 fn read_current_routes() -> Result<Vec<crate::network_snapshot::RouteEntry>, String> {
-    let adapters = crate::win32_net::enumerate_adapters_basic()?;
-    crate::network_snapshot::get_routing_table_blocking_with_adapters(&adapters)
+    crate::network_snapshot::get_routing_table_blocking()
 }
 
 fn parse_contiguous_mask_prefix(mask: std::net::Ipv4Addr) -> Option<u32> {
@@ -704,9 +703,84 @@ pub async fn test_tcp_port(host: String, port: u16) -> Result<CommandResult, Str
     .map_err(|e| format!("TCP port test join error: {e}"))?
 }
 
-/// Get bloatware candidates and installation status
-#[tauri::command]
-pub async fn get_bloatware_candidates() -> Result<Vec<BloatwareItem>, String> {
+/// "Microsoft.BingWeather_4.53.1_x64__8wekyb3d8bbwe" -> "microsoft.bingweather"
+fn appx_name_from_full_name(package_full_name: &str) -> String {
+    package_full_name
+        .split('_')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+}
+
+fn list_registry_subkey_names(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ,
+    };
+
+    let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut names = Vec::new();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(root, subkey_wide.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return names;
+        }
+
+        // Registry key names are at most 255 characters.
+        let mut name_buf = [0u16; 256];
+        for index in 0.. {
+            let mut name_len = name_buf.len() as u32;
+            let status = RegEnumKeyExW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if status != 0 {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
+        }
+        RegCloseKey(hkey);
+    }
+    names
+}
+
+/// Installed + provisioned Appx package names (lowercase), read from the package
+/// repository in the registry: current user, all users, and provisioned packages.
+/// shortcut: these keys are not a documented API, so an empty result falls back to PowerShell.
+fn installed_appx_names_from_registry() -> HashSet<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    [
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Packages",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications",
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(root, subkey)| list_registry_subkey_names(root, subkey))
+    .map(|full_name| appx_name_from_full_name(&full_name))
+    .filter(|name| !name.is_empty())
+    .collect()
+}
+
+async fn installed_appx_names_from_powershell() -> Result<HashSet<String>, String> {
     let ps_script = r#"
         $names = @()
         try {
@@ -742,6 +816,16 @@ pub async fn get_bloatware_candidates() -> Result<Vec<BloatwareItem>, String> {
         }
         _ => {}
     }
+    Ok(installed)
+}
+
+/// Get bloatware candidates and installation status
+#[tauri::command]
+pub async fn get_bloatware_candidates() -> Result<Vec<BloatwareItem>, String> {
+    let mut installed = installed_appx_names_from_registry();
+    if installed.is_empty() {
+        installed = installed_appx_names_from_powershell().await?;
+    }
 
     let mut items: Vec<BloatwareItem> = BLOATWARE_CANDIDATES
         .iter()
@@ -770,6 +854,17 @@ mod tests {
     };
     use crate::network_snapshot::RouteEntry;
     use std::os::windows::process::ExitStatusExt;
+
+    #[test]
+    fn appx_name_is_the_lowercased_part_before_the_version() {
+        assert_eq!(
+            super::appx_name_from_full_name("Microsoft.BingWeather_4.53.1_x64__8wekyb3d8bbwe"),
+            "microsoft.bingweather"
+        );
+        assert_eq!(super::appx_name_from_full_name("MicrosoftTeams"), "microsoftteams");
+        assert_eq!(super::appx_name_from_full_name(""), "");
+    }
+
     use std::process::{ExitStatus, Output};
     use std::time::Duration;
 

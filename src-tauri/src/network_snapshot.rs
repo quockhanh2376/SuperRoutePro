@@ -1,7 +1,5 @@
-use crate::process_exec::{run_cmd_blocking, DEFAULT_CMD_TIMEOUT_SECS};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::time::Duration;
+use std::net::Ipv4Addr;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct NetworkInterface {
@@ -26,64 +24,25 @@ pub struct NetworkSnapshot {
     pub routes: Vec<RouteEntry>,
 }
 
-fn build_interface_index_lookup(adapters: &[crate::win32_net::NativeNic]) -> HashMap<String, String> {
-    let mut lookup = HashMap::new();
-
-    for nic in adapters {
-        let interface_index = nic.interface_index.to_string();
-        for ip_address in &nic.ip_addresses {
-            lookup.insert(ip_address.clone(), interface_index.clone());
-        }
-    }
-
-    lookup
-}
-
-fn parse_ipv4_route_print(
-    output: &str,
-    interface_index_lookup: &HashMap<String, String>,
-) -> Vec<RouteEntry> {
-    let mut routes: Vec<RouteEntry> = Vec::new();
-    let mut in_active_routes = false;
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("Active Routes:") {
-            in_active_routes = true;
-            continue;
-        }
-        if trimmed.starts_with("Persistent Routes:") || trimmed.starts_with("=========") {
-            if in_active_routes && trimmed.starts_with("Persistent") {
-                break;
-            }
-            continue;
-        }
-        if trimmed.starts_with("Network Destination") {
-            continue;
-        }
-        if !in_active_routes || trimmed.is_empty() {
-            continue;
-        }
-
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 5 {
-            continue;
-        }
-
-        let interface_ip = parts[3];
-        routes.push(RouteEntry {
-            destination: parts[0].to_string(),
-            netmask: parts[1].to_string(),
-            gateway: parts[2].to_string(),
-            metric: parts[4].to_string(),
-            interface_index: interface_index_lookup
-                .get(interface_ip)
-                .cloned()
-                .unwrap_or_default(),
-        });
-    }
-
+fn build_route_entries(routes: &[crate::win32_net::NativeRoute]) -> Vec<RouteEntry> {
     routes
+        .iter()
+        .map(|route| {
+            let host_bits = 32u32.saturating_sub(u32::from(route.prefix_length));
+            RouteEntry {
+                destination: route.destination.to_string(),
+                netmask: Ipv4Addr::from(u32::MAX.checked_shl(host_bits).unwrap_or(0)).to_string(),
+                // Same wording as `route print`, which the frontend and route checks expect.
+                gateway: if route.next_hop.is_unspecified() {
+                    "On-link".to_string()
+                } else {
+                    route.next_hop.to_string()
+                },
+                metric: route.metric.to_string(),
+                interface_index: route.interface_index.to_string(),
+            }
+        })
+        .collect()
 }
 
 fn is_blacklisted_nic(nic: &crate::win32_net::NativeNic) -> bool {
@@ -163,71 +122,38 @@ fn build_network_interfaces(
     interfaces
 }
 
-fn read_ipv4_route_table_blocking() -> Result<String, String> {
-    run_cmd_blocking(
-        "route",
-        &["print", "-4"],
-        Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
-    )
-}
-
-pub(crate) fn get_routing_table_blocking_with_adapters(
-    adapters: &[crate::win32_net::NativeNic],
-) -> Result<Vec<RouteEntry>, String> {
-    let output = read_ipv4_route_table_blocking()?;
-    Ok(parse_ipv4_route_print(
-        &output,
-        &build_interface_index_lookup(adapters),
-    ))
+pub(crate) fn get_routing_table_blocking() -> Result<Vec<RouteEntry>, String> {
+    Ok(build_route_entries(&crate::win32_net::read_ipv4_routes()?))
 }
 
 #[tauri::command]
 pub async fn get_network_interfaces(active_only: bool) -> Result<Vec<NetworkInterface>, String> {
-    let adapters =
-        tauri::async_runtime::spawn_blocking(crate::win32_net::enumerate_adapters_for_snapshot)
-            .await
-            .map_err(|error| format!("Task join error: {error}"))??;
+    let adapters = tauri::async_runtime::spawn_blocking(crate::win32_net::enumerate_adapters)
+        .await
+        .map_err(|error| format!("Task join error: {error}"))??;
     Ok(build_network_interfaces(&adapters, active_only))
 }
 
 #[tauri::command]
 pub async fn get_network_snapshot(active_only: bool) -> Result<NetworkSnapshot, String> {
-    let adapters_task =
-        tauri::async_runtime::spawn_blocking(crate::win32_net::enumerate_adapters_for_snapshot);
-    let route_task = tauri::async_runtime::spawn_blocking(read_ipv4_route_table_blocking);
-
-    let adapters = adapters_task
-        .await
-        .map_err(|error| format!("Network adapter task join error: {error}"))??;
-    let route_output = route_task
-        .await
-        .map_err(|error| format!("Route snapshot task join error: {error}"))??;
-    let interface_index_lookup = build_interface_index_lookup(&adapters);
-
-    Ok(NetworkSnapshot {
-        interfaces: build_network_interfaces(&adapters, active_only),
-        routes: parse_ipv4_route_print(&route_output, &interface_index_lookup),
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(NetworkSnapshot {
+            interfaces: build_network_interfaces(
+                &crate::win32_net::enumerate_adapters()?,
+                active_only,
+            ),
+            routes: get_routing_table_blocking()?,
+        })
     })
+    .await
+    .map_err(|error| format!("Network snapshot task join error: {error}"))?
 }
 
 #[tauri::command]
 pub async fn get_routing_table() -> Result<Vec<RouteEntry>, String> {
-    let route_task = tauri::async_runtime::spawn_blocking(read_ipv4_route_table_blocking);
-    let adapters_task =
-        tauri::async_runtime::spawn_blocking(crate::win32_net::enumerate_adapters_for_snapshot);
-
-    let output = route_task
+    tauri::async_runtime::spawn_blocking(get_routing_table_blocking)
         .await
-        .map_err(|error| format!("Route print task join error: {error}"))??;
-    let adapters = adapters_task
-        .await
-        .map_err(|error| format!("Route adapter lookup task join error: {error}"))?
-        .unwrap_or_default();
-
-    Ok(parse_ipv4_route_print(
-        &output,
-        &build_interface_index_lookup(&adapters),
-    ))
+        .map_err(|error| format!("Route table task join error: {error}"))?
 }
 
 #[tauri::command]
@@ -237,47 +163,34 @@ pub fn invalidate_network_adapter_cache() {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_interface_index_lookup, build_network_interfaces, is_blacklisted_nic,
-        parse_ipv4_route_print,
-    };
-    use crate::win32_net::NativeNic;
+    use super::{build_network_interfaces, build_route_entries, is_blacklisted_nic};
+    use crate::win32_net::{NativeNic, NativeRoute};
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn route_print_parser_maps_interface_ip_back_to_interface_index() {
-        let output = r#"
-===========================================================================
-Interface List
-  7...aa bb cc dd ee ff ...... Wi-Fi
-===========================================================================
-IPv4 Route Table
-===========================================================================
-Active Routes:
-Network Destination        Netmask          Gateway       Interface  Metric
-          0.0.0.0          0.0.0.0      192.168.1.1   192.168.1.10     25
-      192.168.1.0    255.255.255.0         On-link    192.168.1.10    281
-===========================================================================
-Persistent Routes:
-  None
-"#;
-
-        let adapters = vec![NativeNic {
+    fn route_entries_use_route_print_netmask_and_on_link_wording() {
+        let route = |destination: [u8; 4], prefix_length, next_hop: [u8; 4]| NativeRoute {
+            destination: Ipv4Addr::from(destination),
+            prefix_length,
+            next_hop: Ipv4Addr::from(next_hop),
+            metric: 25,
             interface_index: 7,
-            description: "Intel(R) Wi-Fi".to_string(),
-            mac_address: "AA-BB-CC-DD-EE-FF".to_string(),
-            friendly_name: "Wi-Fi".to_string(),
-            ip_addresses: vec!["192.168.1.10".to_string()],
-            gateways: vec!["192.168.1.1".to_string()],
-            oper_status_up: true,
-        }];
+        };
 
-        let routes = parse_ipv4_route_print(output, &build_interface_index_lookup(&adapters));
+        let entries = build_route_entries(&[
+            route([0, 0, 0, 0], 0, [192, 168, 1, 1]),
+            route([192, 168, 1, 0], 24, [0, 0, 0, 0]),
+            route([192, 168, 1, 10], 32, [0, 0, 0, 0]),
+        ]);
 
-        assert_eq!(routes.len(), 2);
-        assert_eq!(routes[0].interface_index, "7");
-        assert_eq!(routes[1].interface_index, "7");
-        assert_eq!(routes[0].gateway, "192.168.1.1");
-        assert_eq!(routes[1].gateway, "On-link");
+        assert_eq!(entries[0].netmask, "0.0.0.0");
+        assert_eq!(entries[0].gateway, "192.168.1.1");
+        assert_eq!(entries[0].metric, "25");
+        assert_eq!(entries[0].interface_index, "7");
+        assert_eq!(entries[1].destination, "192.168.1.0");
+        assert_eq!(entries[1].netmask, "255.255.255.0");
+        assert_eq!(entries[1].gateway, "On-link");
+        assert_eq!(entries[2].netmask, "255.255.255.255");
     }
 
     #[test]

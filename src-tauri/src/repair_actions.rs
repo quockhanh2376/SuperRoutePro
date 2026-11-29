@@ -154,7 +154,7 @@ pub fn run_machine_action_blocking(
         RepairMachineAction::ResetFirewall => network::reset_firewall_blocking()?,
         RepairMachineAction::ResetWinHttpProxy => network::reset_winhttp_proxy_blocking()?,
         RepairMachineAction::RestartActiveAdapters => {
-            match crate::win32_net::enumerate_adapters_basic() {
+            match crate::win32_net::enumerate_adapters() {
                 Ok(adapters) => {
                     let mut restarted = 0;
                     let mut errors = Vec::new();

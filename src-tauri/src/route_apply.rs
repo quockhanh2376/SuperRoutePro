@@ -185,7 +185,7 @@ pub fn apply_persist_config_with_adapters(
             &wan.gateway,
             metric,
             &interface_index,
-            || crate::network_snapshot::get_routing_table_blocking_with_adapters(adapters),
+            crate::network_snapshot::get_routing_table_blocking,
             clear_default_routes,
             |gw, m, if_idx| {
                 let target_wan = WanConfig {
@@ -263,9 +263,10 @@ pub fn resolve_nic_interface_index_from_adapters(
         }
     }
 
-    let normalized_mac = nic.mac_address.replace(':', "-").to_uppercase();
+    // An empty saved MAC must not match adapters without one (tunnels, loopback).
+    let normalized_mac = nic.mac_address.trim().replace(':', "-").to_uppercase();
     for adapter in adapters {
-        if adapter.mac_address.to_uppercase() == normalized_mac {
+        if !normalized_mac.is_empty() && adapter.mac_address.to_uppercase() == normalized_mac {
             return Ok(adapter.interface_index.to_string());
         }
     }
@@ -288,9 +289,11 @@ pub fn resolve_custom_route_interface_index(
                 return Ok(index.clone());
             }
 
-            let normalized_mac = nic.mac_address.replace(':', "-").to_uppercase();
-            if let Some(index) = nic_index_lookup.get(&normalized_mac) {
-                return Ok(index.clone());
+            let normalized_mac = nic.mac_address.trim().replace(':', "-").to_uppercase();
+            if !normalized_mac.is_empty() {
+                if let Some(index) = nic_index_lookup.get(&normalized_mac) {
+                    return Ok(index.clone());
+                }
             }
 
             Err(format!(
@@ -391,8 +394,45 @@ fn run_route_command(args: &[&str]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_default_gateway_with_rollback, SavedDefaultRoute};
+    use super::{
+        apply_default_gateway_with_rollback, build_nic_index_lookup,
+        resolve_custom_route_interface_index, resolve_nic_interface_index_from_adapters,
+        SavedDefaultRoute,
+    };
     use crate::network_snapshot::RouteEntry;
+    use crate::route_persist::{CustomRoute, NicIdentifier};
+    use crate::win32_net::NativeNic;
+
+    #[test]
+    fn empty_saved_mac_never_matches_an_adapter_without_mac() {
+        let adapters = vec![NativeNic {
+            interface_index: 56,
+            description: "Tailscale Tunnel".to_string(),
+            mac_address: String::new(),
+            friendly_name: String::new(),
+            ip_addresses: vec!["100.96.250.96".to_string()],
+            gateways: vec![],
+            oper_status_up: true,
+        }];
+        let renamed_nic = NicIdentifier {
+            description: "Old Adapter Name".to_string(),
+            mac_address: "  ".to_string(),
+        };
+
+        assert!(resolve_nic_interface_index_from_adapters(&renamed_nic, &adapters).is_err());
+
+        let route = CustomRoute {
+            destination: "10.0.0.0".to_string(),
+            mask: "255.0.0.0".to_string(),
+            gateway: "192.168.1.1".to_string(),
+            metric: "1".to_string(),
+            nic: Some(renamed_nic),
+        };
+        assert!(
+            resolve_custom_route_interface_index(&route, "7", &build_nic_index_lookup(&adapters))
+                .is_err()
+        );
+    }
 
     fn sample_default_route(gateway: &str, interface_index: &str, metric: &str) -> RouteEntry {
         RouteEntry {

@@ -5,6 +5,50 @@ Update it after each meaningful work session so the team and NotebookLM stay ali
 
 --------------------------------------------------------------------------------
 
+## 2026-11-29 - Release v10.2.1: Native IP Helper Snapshot, Registry Bloatware Scan, Empty-MAC Fix
+
+**Goals**
+- Find where the app actually spends time and remove it. `fast-anything` (port hot functions to Rust) was evaluated first and rejected: the heavy work is already Rust and the frontend runs in WebView2, which that tool cannot profile.
+
+**Measured Before (this machine, 16 cores, median)**
+- `getmac /fo csv /v /nh` ~= `496 ms` (NIC description/MAC enrichment after each load)
+- `powershell Get-AppxPackage` ~= `442-481 ms` (Bloatware modal, current-user path only)
+- `route print -4` ~= `173 ms` (every snapshot)
+- `netsh interface ipv4 show interfaces` + `show addresses` ~= `95 ms` (every snapshot)
+- Frontend is not a bottleneck: full `App` re-render on a latency tick ~= `0.49 ms`, one appended ping log line ~= `1.40 ms`, mount ~= `20 ms` (jsdom, React dev build).
+
+**Done**
+- `src-tauri/src/win32_net.rs`: adapters now come from `GetAdaptersAddresses` and routes from `GetIpForwardTable2` + `GetIpInterfaceEntry`. Removed the `netsh`/`getmac` parsing, the CSV parser, and the two-level (basic/enriched) adapter cache. `enumerate_adapters_basic()` and `enumerate_adapters_for_snapshot()` are gone; everything calls `enumerate_adapters()`.
+- `src-tauri/src/network_snapshot.rs`: removed the `route print -4` parser. `get_routing_table_blocking()` no longer needs the adapter list because the route row already carries the interface index.
+- `src-tauri/src/network.rs`: the Bloatware modal reads installed/provisioned Appx names from the registry (HKCU package repository, HKLM package repository, `AppxAllUserStore\Applications`). The old PowerShell query is kept as a fallback when the registry returns nothing.
+- `src-tauri/src/route_apply.rs`: a saved NIC with an empty (or whitespace) MAC no longer matches adapters that have no MAC (tunnels, loopback), for both the main NIC and per-route NICs.
+- `src-tauri/Cargo.toml`: added `windows-sys` features `Win32_NetworkManagement_IpHelper`, `Win32_NetworkManagement_Ndis`, `Win32_Networking_WinSock`. No new crates.
+
+**Measured After**
+- Adapter enumeration ~= `1.86 ms`, route table ~= `0.18 ms` (debug build), description and MAC included in the same call.
+- Bloatware name scan ~= `2 ms`.
+
+**Verification**
+- `npm run check`
+- Native route table diffed against `route print -4`: 37 rows, identical values and order (destination, netmask, gateway, interface, metric).
+- Native adapters compared with `getmac` and `netsh`: 10 adapters, same descriptions, MACs, and connected state.
+- Registry scan vs PowerShell: same installed state for all 29 bloatware candidates; every PowerShell name is present in the registry result.
+
+**Notes And Decisions**
+- `GetIpForwardTable2` also returns routes on disconnected interfaces; they are filtered out with `MIB_IPINTERFACE_ROW.Connected` so the result matches `route print`.
+- Route metric shown is route metric + interface metric, the same number `route print` prints.
+- Behavior changes: NIC descriptions are correct on first load (no more "Ethernet 5" then rename), virtual adapters are blacklisted on first load, tunnel adapters report an empty MAC instead of `"N/A"`, and output no longer depends on the Windows display language.
+- Without admin rights the old Bloatware scan only saw the current user's packages; the registry scan always includes all-user and provisioned packages.
+- The registry keys used for the Bloatware scan are not a documented API.
+
+**Not Verified**
+- Registry scan vs `Get-AppxPackage -AllUsers` and `Get-AppxProvisionedPackage -Online` (both need elevation; this session was not elevated).
+- No manual run of the packaged app in this session.
+
+**Next Steps**
+- Open the Bloatware modal once from an elevated app session and compare with the previous list.
+- Bloatware removal still shells out to PowerShell.
+
 ## 2026-04-04 - Phase 2 Through Phase 5 Completed: Safety, Tests, Docs, Profiling, And Polish
 
 **Done**
