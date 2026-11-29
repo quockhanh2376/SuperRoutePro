@@ -1,6 +1,6 @@
 [package]
 name = "super-route-pro"
-version = "10.2.2"
+version = "10.2.3"
 default-run = "SuperRoute"
 description = "Super Route Pro - Network Routing Manager"
 authors = ["Zonzon"]
