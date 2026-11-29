@@ -5,6 +5,29 @@ Update it after each meaningful work session so the team and NotebookLM stay ali
 
 --------------------------------------------------------------------------------
 
+## 2026-11-29 - Release v10.2.4: Restart Explorer For The Signed-In User
+
+**Goals**
+- Fix a frozen taskbar, Start menu or desktop for whoever is signed in, standard or admin, without needing Repair Mode.
+
+**Done**
+- `src-tauri/src/explorer_restart.rs` (new): stops the `explorer.exe` processes of the app's own Windows session with a non-1 exit code, so Winlogon restarts the shell under the user's own token. If the shell is not back after 6 seconds and the app is not elevated, the app starts `explorer.exe` itself.
+- `src-tauri/src/network.rs`: `run_network_command` handles the `restart explorer` label in-process (no `cmd`, no PowerShell).
+- `src/components/RightToolsPanel.tsx`, `src/App.tsx`: "Restart Explorer" button in Diagnostics & Repair, with a confirmation because open File Explorer windows close.
+
+**Notes And Decisions**
+- Runs in the app, not the broker: the action belongs to the signed-in user's session and needs no admin rights.
+- An elevated app never starts Explorer itself, because the desktop would then run elevated; it reports manual steps instead.
+
+**Verification**
+- `npm run check`
+- Manual test `restarts_the_real_shell` (ignored by default) on this machine: Explorer stopped and Windows restarted it in about 0.3 s, non-elevated.
+
+**Not Verified**
+- Pressing the button inside the packaged app, and the case where the app itself runs elevated.
+
+--------------------------------------------------------------------------------
+
 ## 2026-11-29 - Release v10.2.3: Repair Mode Unlocks Itself Once After Install
 
 **Goals**
