@@ -459,12 +459,14 @@ mod tests {
             connected: true,
             target_sid: None,
             requires_unlock: false,
+            expires_in_secs: None,
         };
         let locked = RepairSessionStatus {
             locked: true,
             connected: false,
             target_sid: None,
             requires_unlock: true,
+            expires_in_secs: None,
         };
 
         assert!(local_session_can_run_privileged_actions_with(&unlocked, true));

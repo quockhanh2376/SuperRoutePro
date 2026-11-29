@@ -7,6 +7,9 @@ pub struct RepairSessionStatus {
     pub connected: bool,
     pub target_sid: Option<String>,
     pub requires_unlock: bool,
+    /// Seconds until an unlocked session locks itself; `None` while locked.
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
 }
 
 impl RepairSessionStatus {
@@ -16,6 +19,7 @@ impl RepairSessionStatus {
             connected: false,
             target_sid: None,
             requires_unlock: true,
+            expires_in_secs: None,
         }
     }
 }

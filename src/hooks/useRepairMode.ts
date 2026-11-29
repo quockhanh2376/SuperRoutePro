@@ -21,6 +21,8 @@ interface UseRepairModeResult {
   setSelectedRepairTargetSid: Dispatch<SetStateAction<string | null>>;
   repairLoading: boolean;
   repairUnlocking: boolean;
+  /** Seconds until Repair Mode locks itself; null while locked. */
+  repairSecondsLeft: number | null;
   loadRepairTargets: () => Promise<void>;
   handleUnlockRepair: () => Promise<void>;
   handleLockRepair: () => Promise<void>;
@@ -42,6 +44,7 @@ export function useRepairMode({ setStatusMessage }: UseRepairModeOptions): UseRe
   const [selectedRepairTargetSid, setSelectedRepairTargetSid] = useState<string | null>(null);
   const [repairLoading, setRepairLoading] = useState(true);
   const [repairUnlocking, setRepairUnlocking] = useState(false);
+  const [repairSecondsLeft, setRepairSecondsLeft] = useState<number | null>(null);
 
   const repairAppInstanceId = useMemo(
     () => globalThis.crypto?.randomUUID?.() ?? `srp-ui-${Date.now()}`,
@@ -143,6 +146,40 @@ export function useRepairMode({ setStatusMessage }: UseRepairModeOptions): UseRe
     }
   }, [setStatusMessage]);
 
+  // Countdown to the session's hard time limit. The backend enforces the limit;
+  // this only shows it and syncs the UI when it is reached.
+  useEffect(() => {
+    const expiresInSecs = repairSession.expires_in_secs;
+    if (repairSession.locked || expiresInSecs == null) {
+      setRepairSecondsLeft(null);
+      return;
+    }
+
+    const expiresAt = Date.now() + expiresInSecs * 1000;
+    let timerId: number | null = null;
+    const tick = () => {
+      const secondsLeft = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      setRepairSecondsLeft(secondsLeft);
+      if (secondsLeft > 0) return;
+
+      if (timerId !== null) window.clearInterval(timerId);
+      void lockRepairMode()
+        .then((status) => {
+          setRepairSession(status);
+          setStatusMessage("Repair Mode locked automatically: the 60-minute limit was reached.");
+        })
+        .catch((error: unknown) => {
+          setStatusMessage(formatErrorMessage("Repair lock error", error));
+        });
+    };
+
+    timerId = window.setInterval(tick, 1000);
+    tick();
+    return () => {
+      if (timerId !== null) window.clearInterval(timerId);
+    };
+  }, [repairSession, setStatusMessage]);
+
   return {
     repairSession,
     setRepairSession,
@@ -150,6 +187,7 @@ export function useRepairMode({ setStatusMessage }: UseRepairModeOptions): UseRe
     setSelectedRepairTargetSid,
     repairLoading,
     repairUnlocking,
+    repairSecondsLeft,
     loadRepairTargets,
     handleUnlockRepair,
     handleLockRepair,

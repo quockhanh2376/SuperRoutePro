@@ -70,7 +70,8 @@ fn run() -> Result<(), String> {
         let (mut stream, _) = match listener.accept() {
             Ok(connection) => connection,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                if !parent_process.is_running() {
+                // Exit when the app is gone or the session hit its time limit.
+                if !parent_process.is_running() || session_manager.status().locked {
                     session_manager.lock();
                     break;
                 }

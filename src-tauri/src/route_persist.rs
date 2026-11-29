@@ -40,6 +40,14 @@ pub struct CustomRoute {
     pub nic: Option<NicIdentifier>,
 }
 
+/// The network a config was saved on: its gateway and that gateway's MAC address.
+/// Routes are only applied while this gateway is reachable with the same MAC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkFingerprint {
+    pub gateway: String,
+    pub gateway_mac: String,
+}
+
 /// Full persist configuration written by the UI and read by the service.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistConfig {
@@ -52,6 +60,10 @@ pub struct PersistConfig {
     pub custom_routes: Vec<CustomRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Filled in on save. Configs saved before this field existed have none
+    /// and keep the old behavior (applied on every network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkFingerprint>,
 }
 
 impl PersistConfig {
@@ -63,6 +75,7 @@ impl PersistConfig {
             wan: None,
             custom_routes: Vec::new(),
             updated_at: None,
+            network: None,
         }
     }
 }
@@ -229,6 +242,7 @@ mod tests {
                 }),
             }],
             updated_at: Some("2026-03-21T09:00:00Z".into()),
+            network: None,
         }
     }
 

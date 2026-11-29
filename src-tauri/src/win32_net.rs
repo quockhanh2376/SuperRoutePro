@@ -11,6 +11,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry,
     GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    SendARP,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_INET};
@@ -208,6 +209,33 @@ pub fn enumerate_adapters() -> Result<Vec<NativeNic>, String> {
     let adapters = enumerate_adapters_inner()?;
     cache_adapters(&adapters);
     Ok(adapters)
+}
+
+/// MAC address of an on-link IPv4 host (ARP), formatted like adapter MACs.
+/// `None` when the host is not on a connected subnet or does not answer.
+pub fn resolve_mac_address(ip: Ipv4Addr) -> Option<String> {
+    // ARP for an off-subnet address waits ~3 s for nothing, so ask only when on-link.
+    let on_link = read_ipv4_routes().ok()?.iter().any(|route| {
+        route.next_hop.is_unspecified()
+            && (1..32).contains(&route.prefix_length)
+            && (u32::from(ip) ^ u32::from(route.destination)) >> (32 - route.prefix_length) == 0
+    });
+    if !on_link {
+        return None;
+    }
+
+    let mut mac = [0u8; 8];
+    let mut mac_length = mac.len() as u32;
+    let status = unsafe {
+        SendARP(
+            u32::from_ne_bytes(ip.octets()),
+            0,
+            mac.as_mut_ptr().cast(),
+            &mut mac_length,
+        )
+    };
+    let mac = &mac[..(mac_length as usize).min(mac.len())];
+    (status == NO_ERROR && mac.iter().any(|byte| *byte != 0)).then(|| format_mac_address(mac))
 }
 
 /// Interface metric, or `None` when the interface is disconnected or gone.

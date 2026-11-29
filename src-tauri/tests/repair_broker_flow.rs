@@ -73,11 +73,13 @@ fn repair_broker_request_flow_reports_health_and_shutdowns_cleanly() {
             connected,
             target_sid,
             requires_unlock,
+            expires_in_secs,
         }) => {
             assert!(!locked);
             assert!(connected);
             assert_eq!(target_sid, None);
             assert!(!requires_unlock);
+            assert!(expires_in_secs.is_some());
         }
         other => panic!("unexpected response: {other:?}"),
     }

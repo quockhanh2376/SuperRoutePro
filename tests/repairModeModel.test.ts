@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  formatRepairCountdown,
   getProfileSensitiveActionHint,
   getRepairModeBadgeLabel,
   isMachineRepairEnabled,
@@ -11,6 +12,14 @@ import {
 test("repair mode badge defaults to locked", () => {
   assert.equal(getRepairModeBadgeLabel(true), "Repair Mode: Locked");
   assert.equal(getRepairModeBadgeLabel(false), "Repair Mode: Unlocked");
+});
+
+test("repair countdown is formatted as zero-padded minutes and seconds", () => {
+  assert.equal(formatRepairCountdown(3600), "60:00");
+  assert.equal(formatRepairCountdown(3599), "59:59");
+  assert.equal(formatRepairCountdown(65), "01:05");
+  assert.equal(formatRepairCountdown(0), "00:00");
+  assert.equal(formatRepairCountdown(-3), "00:00");
 });
 
 test("machine repair actions stay disabled while repair mode is locked", () => {

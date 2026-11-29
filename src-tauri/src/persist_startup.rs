@@ -14,7 +14,10 @@ pub fn save_enabled_config(config: &PersistConfig) -> Result<(), String> {
         return clear_persisted_startup_state();
     }
 
-    route_persist::save_config(config)?;
+    // Remember which network this config belongs to, so it is not forced onto others.
+    let mut config = config.clone();
+    config.network = crate::route_monitor::capture_network_fingerprint(&config);
+    route_persist::save_config(&config)?;
 
     #[cfg(target_os = "windows")]
     {

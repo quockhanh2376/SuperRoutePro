@@ -124,6 +124,8 @@ export interface RepairSessionStatus {
   connected: boolean;
   target_sid: string | null;
   requires_unlock: boolean;
+  /** Seconds until an unlocked session locks itself; absent while locked. */
+  expires_in_secs?: number | null;
 }
 
 export interface RepairServiceHealth {

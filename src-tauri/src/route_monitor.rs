@@ -1,13 +1,68 @@
 use crate::network_snapshot::{get_routing_table_blocking, RouteEntry};
 use crate::route_apply;
-use crate::route_persist::{CustomRoute, PersistConfig};
+use crate::route_persist::{CustomRoute, NetworkFingerprint, PersistConfig};
 use crate::win32_net::NativeNic;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 pub const ROUTE_MONITOR_POLL_INTERVAL: Duration = Duration::from_secs(8);
 pub const ROUTE_MONITOR_CONFIRMATION_PASSES: u8 = 2;
 
+/// The gateway that identifies the saved network: the WAN gateway, otherwise the
+/// first custom-route gateway.
+fn fingerprint_gateway(config: &PersistConfig) -> Option<Ipv4Addr> {
+    config
+        .wan
+        .iter()
+        .map(|wan| wan.gateway.as_str())
+        .chain(config.custom_routes.iter().map(|route| route.gateway.as_str()))
+        .filter_map(|gateway| gateway.trim().parse::<Ipv4Addr>().ok())
+        .find(|gateway| !gateway.is_unspecified())
+}
+
+fn capture_network_fingerprint_with(
+    config: &PersistConfig,
+    resolve_mac: impl Fn(Ipv4Addr) -> Option<String>,
+) -> Option<NetworkFingerprint> {
+    let gateway = fingerprint_gateway(config)?;
+    Some(NetworkFingerprint {
+        gateway: gateway.to_string(),
+        gateway_mac: resolve_mac(gateway)?,
+    })
+}
+
+/// Fingerprint of the network the machine is on right now, for a config being saved.
+/// `None` when the config has no gateway or the gateway does not answer.
+pub fn capture_network_fingerprint(config: &PersistConfig) -> Option<NetworkFingerprint> {
+    capture_network_fingerprint_with(config, crate::win32_net::resolve_mac_address)
+}
+
+fn is_on_saved_network_with(
+    config: &PersistConfig,
+    resolve_mac: impl Fn(Ipv4Addr) -> Option<String>,
+) -> bool {
+    let Some(saved) = &config.network else {
+        // Saved before fingerprints existed: keep applying everywhere.
+        return true;
+    };
+    saved
+        .gateway
+        .parse::<Ipv4Addr>()
+        .ok()
+        .and_then(resolve_mac)
+        .is_some_and(|mac| mac.eq_ignore_ascii_case(&saved.gateway_mac))
+}
+
+/// True when the saved gateway is reachable with the saved MAC, i.e. the machine is
+/// on the network the config was made for. Elsewhere Windows defaults are left alone.
+pub fn is_on_saved_network(config: &PersistConfig) -> bool {
+    is_on_saved_network_with(config, crate::win32_net::resolve_mac_address)
+}
+
 pub fn inspect_config_drift(config: &PersistConfig) -> Result<Option<String>, String> {
+    if !is_on_saved_network(config) {
+        return Ok(None);
+    }
     let adapters = crate::win32_net::enumerate_adapters()?;
     let routes = get_routing_table_blocking()?;
     build_drift_signature(config, &routes, &adapters)
@@ -115,7 +170,45 @@ mod tests {
                 nic: None,
             }],
             updated_at: None,
+            network: None,
         }
+    }
+
+    #[test]
+    fn saved_network_only_matches_the_same_gateway_mac() {
+        use super::{capture_network_fingerprint_with, is_on_saved_network_with};
+
+        let office = |_| Some("AA-AA-AA-AA-AA-01".to_string());
+        let mut config = sample_config();
+        assert!(
+            is_on_saved_network_with(&config, |_| None),
+            "configs without a fingerprint keep applying everywhere"
+        );
+
+        config.network = capture_network_fingerprint_with(&config, office);
+        let saved = config.network.clone().expect("gateway answered, so a fingerprint exists");
+        assert_eq!(saved.gateway, "192.168.1.1");
+
+        assert!(is_on_saved_network_with(&config, office));
+        assert!(is_on_saved_network_with(&config, |_| Some("aa-aa-aa-aa-aa-01".to_string())));
+        // Home router on the same subnet and IP, different device.
+        assert!(!is_on_saved_network_with(&config, |_| Some("BB-BB-BB-BB-BB-02".to_string())));
+        // Different subnet: the gateway does not answer.
+        assert!(!is_on_saved_network_with(&config, |_| None));
+    }
+
+    #[test]
+    fn fingerprint_uses_first_custom_route_gateway_when_there_is_no_wan() {
+        use super::capture_network_fingerprint_with;
+
+        let mut config = sample_config();
+        config.wan = None;
+        config.custom_routes[0].gateway = "10.184.5.3".to_string();
+        let saved = capture_network_fingerprint_with(&config, |_| Some("CC".to_string()))
+            .expect("custom route gateway is the fallback anchor");
+        assert_eq!(saved.gateway, "10.184.5.3");
+
+        assert_eq!(capture_network_fingerprint_with(&config, |_| None), None);
     }
 
     #[test]

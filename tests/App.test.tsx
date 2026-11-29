@@ -108,6 +108,7 @@ function buildOverrides(options?: {
       setSelectedRepairTargetSid: () => {},
       repairLoading: false,
       repairUnlocking: false,
+      repairSecondsLeft: options?.repairLocked ? null : 3599,
       loadRepairTargets: async () => {},
       handleUnlockRepair: async () => {},
       handleLockRepair: async () => {},
@@ -461,4 +462,10 @@ test("App registers route-watcher listener once and reloads NICs when toggling A
   });
   assert.equal(listenerRegistrations, 1);
   assert.deepEqual(loadCalls, [true, false, true]);
+});
+
+test("App shows the Repair Mode countdown on the Lock button while unlocked", () => {
+  render(<App overrides={buildOverrides()} />);
+
+  assert.ok(screen.getByRole("button", { name: "Lock 59:59" }));
 });

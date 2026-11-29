@@ -179,6 +179,11 @@ fn route_service_tick(state: &mut RouteServiceState) -> Result<(), String> {
         state.reset();
         return Ok(());
     }
+    // Away from the saved network: touch nothing, and re-apply as soon as we are back.
+    if !super_route_pro_lib::route_monitor::is_on_saved_network(&config) {
+        state.reset();
+        return Ok(());
+    }
 
     let config_stamp = config.updated_at.clone().unwrap_or_else(|| persist_config_stamp(&config));
     if state.last_applied_config_stamp.as_deref() != Some(config_stamp.as_str()) {

@@ -76,6 +76,7 @@ fn persist_config_save_load_and_clear_roundtrip() {
             }),
         }],
         updated_at: Some("2026-03-27T08:00:00Z".to_string()),
+        network: None,
     };
 
     let path = route_persist::config_path().expect("config path should resolve");
@@ -118,6 +119,7 @@ fn persist_config_concurrent_reads_and_writes_never_expose_corrupt_json_or_lefto
         }),
         custom_routes: Vec::new(),
         updated_at: Some("2026-11-27T00:00:00Z".to_string()),
+        network: None,
     };
     route_persist::save_config(&base_config).expect("initial config should save");
 

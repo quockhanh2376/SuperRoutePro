@@ -3,6 +3,7 @@ use crate::repair_protocol::{
 };
 #[cfg(not(target_os = "windows"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "windows"))]
 static NEXT_UNLOCK_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -43,8 +44,12 @@ fn generate_unlock_nonce() -> String {
     )
 }
 
+/// Hard limit on an unlocked Repair Mode session, counted from the unlock.
+pub const REPAIR_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
+
 #[derive(Debug, Default)]
 pub struct RepairSessionManager {
+    expires_at: Option<Instant>,
     app_instance_id: Option<String>,
     connection_id: Option<String>,
     target_sid: Option<String>,
@@ -59,6 +64,7 @@ impl RepairSessionManager {
     }
 
     pub fn unlock(&mut self, app_instance_id: impl Into<String>, connection_id: impl Into<String>) {
+        self.expires_at = Some(Instant::now() + REPAIR_SESSION_TTL);
         self.app_instance_id = Some(app_instance_id.into());
         self.connection_id = Some(connection_id.into());
         self.pending_app_instance_id = None;
@@ -67,6 +73,7 @@ impl RepairSessionManager {
     }
 
     pub fn lock(&mut self) {
+        self.expires_at = None;
         self.app_instance_id = None;
         self.connection_id = None;
         self.target_sid = None;
@@ -143,20 +150,47 @@ impl RepairSessionManager {
     }
 
     pub fn status(&self) -> RepairSessionStatus {
-        let locked = self.app_instance_id.is_none();
+        // An unlocked session past its deadline reports locked, so every action is refused.
+        let remaining = self
+            .expires_at
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .filter(|remaining| !remaining.is_zero() && self.app_instance_id.is_some());
+        let locked = remaining.is_none();
 
         RepairSessionStatus {
             locked,
-            connected: self.connection_id.is_some(),
+            connected: !locked && self.connection_id.is_some(),
             target_sid: self.target_sid.clone(),
             requires_unlock: locked,
+            expires_in_secs: remaining.map(|remaining| remaining.as_secs_f64().ceil() as u64),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RepairSessionManager;
+    use super::{RepairSessionManager, REPAIR_SESSION_TTL};
+    use std::time::Instant;
+
+    #[test]
+    fn unlocked_session_reports_remaining_time_and_locks_at_the_deadline() {
+        let mut manager = RepairSessionManager::new();
+        assert_eq!(manager.status().expires_in_secs, None);
+
+        manager.unlock("app-1", "conn-1");
+        let status = manager.status();
+        assert!(!status.locked);
+        assert!(status.connected);
+        let remaining = status.expires_in_secs.expect("unlocked session has a deadline");
+        assert!(remaining > 0 && remaining <= REPAIR_SESSION_TTL.as_secs());
+
+        manager.expires_at = Some(Instant::now());
+        let expired = manager.status();
+        assert!(expired.locked);
+        assert!(expired.requires_unlock);
+        assert!(!expired.connected);
+        assert_eq!(expired.expires_in_secs, None);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

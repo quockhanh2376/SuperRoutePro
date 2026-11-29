@@ -30,6 +30,7 @@ import {
   isAdminElevationError,
 } from "./errorUtils";
 import {
+  formatRepairCountdown,
   getProfileSensitiveActionHint,
   isMachineRepairEnabled,
   isProfileSensitiveActionEnabled,
@@ -229,6 +230,7 @@ export default function App({ overrides }: AppProps = {}) {
     setSelectedRepairTargetSid,
     repairLoading,
     repairUnlocking,
+    repairSecondsLeft,
     loadRepairTargets,
     handleUnlockRepair,
     handleLockRepair,
@@ -929,7 +931,9 @@ export default function App({ overrides }: AppProps = {}) {
           >
             {repairSession.locked
               ? (repairUnlocking ? "Unlocking..." : "Unlock")
-              : "Lock"}
+              : (repairSecondsLeft != null
+                ? `Lock ${formatRepairCountdown(repairSecondsLeft)}`
+                : "Lock")}
           </button>
 
           <button

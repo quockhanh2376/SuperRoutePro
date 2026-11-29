@@ -18,6 +18,7 @@ fn repair_protocol_types_serialize_expected_status_fields() {
         connected: false,
         target_sid: Some("S-1-5-21-1000".to_string()),
         requires_unlock: true,
+        expires_in_secs: None,
     };
     let session_json = serde_json::to_value(&session).expect("session should serialize");
     assert_eq!(session_json["locked"], true);
@@ -145,6 +146,7 @@ fn persist_config_actions_serialize_expected_requests() {
                 nic: None,
             }],
             updated_at: Some("2026-03-22T00:00:00Z".to_string()),
+            network: None,
         },
     });
 
