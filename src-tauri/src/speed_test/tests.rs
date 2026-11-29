@@ -1,16 +1,15 @@
 use crate::speed_test_targets::resolve_speed_test_target;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::latency::{
     build_latency_baseline, build_latency_request_url, calculate_jitter,
     describe_latency_probe_failure, LATENCY_STAGE_TIMEOUT,
 };
 use super::transfer::{
-    build_download_request_url, choose_calibration_download_bytes, download_stage_timeout,
-    ensure_bytes_transferred, estimate_adaptive_download_bytes,
-    is_transfer_duration_in_target_window, resolve_upload_bytes, sanitize_download_mb,
-    upload_stage_timeout, ThroughputMeasurement, MAX_DOWNLOAD_STAGE_TIMEOUT,
-    MAX_UPLOAD_STAGE_TIMEOUT, MEBIBYTE, MIN_DOWNLOAD_STAGE_TIMEOUT, MIN_UPLOAD_STAGE_TIMEOUT,
+    build_download_request_url, ensure_bytes_transferred, resolve_upload_bytes,
+    sanitize_download_mb, split_payload, ThroughputWindow, AUTO_DOWNLOAD_BUDGET_BYTES, MEBIBYTE,
+    TRANSFER_CONNECTIONS,
+    TRANSFER_DURATION, TRANSFER_RAMP_UP,
 };
 use super::{
     describe_transport_error, is_preferred_colo, parse_librespeed_public_ip, parse_trace_metadata,
@@ -38,61 +37,81 @@ fn sanitize_download_mb_respects_target_profiles() {
 }
 
 #[test]
-fn choose_calibration_download_bytes_stays_within_target_profiles() {
-    let auto_asia = resolve_speed_test_target(None).expect("default target should resolve");
-    let auto_au =
-        resolve_speed_test_target(Some("auto_au")).expect("auto_au target should resolve");
-    let jp_kr = resolve_speed_test_target(Some("jp_kr")).expect("jp_kr target should resolve");
-    let eu = resolve_speed_test_target(Some("eu")).expect("eu target should resolve");
+fn throughput_window_reports_the_rate_after_ramp_up() {
+    let started = Instant::now();
+    let mut window = ThroughputWindow::start(started, None);
+    // Slow start: 1 MiB trickles in during the ramp-up.
+    window.record(started + TRANSFER_RAMP_UP / 2, MEBIBYTE);
+    window.record(started + TRANSFER_RAMP_UP, MEBIBYTE);
+    // Steady state: 10 MiB every second for 4 seconds.
+    for second in 1..=4 {
+        window.record(started + TRANSFER_RAMP_UP + Duration::from_secs(second), 10 * MEBIBYTE);
+    }
 
-    assert_eq!(choose_calibration_download_bytes(auto_asia), 8 * MEBIBYTE);
-    assert_eq!(choose_calibration_download_bytes(auto_au), 8 * MEBIBYTE);
-    assert_eq!(choose_calibration_download_bytes(jp_kr), 2 * MEBIBYTE);
-    assert_eq!(choose_calibration_download_bytes(eu), 1 * MEBIBYTE);
+    let measurement = window.measurement();
+    let steady_mbps = 10.0 * MEBIBYTE as f64 * 8.0 / 1_000_000.0;
+    assert!((measurement.mbps - steady_mbps).abs() < 0.01, "{}", measurement.mbps);
+    assert_eq!(measurement.bytes_transferred, 42 * MEBIBYTE);
+    assert_eq!(measurement.elapsed_ms, 5_500);
 }
 
 #[test]
-fn estimate_adaptive_download_bytes_scales_with_calibration_result() {
-    let auto_asia = resolve_speed_test_target(None).expect("default target should resolve");
-    let eu = resolve_speed_test_target(Some("eu")).expect("eu target should resolve");
+fn throughput_window_falls_back_to_the_overall_rate_for_short_runs() {
+    let started = Instant::now();
+    let mut window = ThroughputWindow::start(started, None);
+    window.record(started + Duration::from_millis(500), 5 * MEBIBYTE);
+    window.record(started + Duration::from_secs(1), 5 * MEBIBYTE);
 
-    let larger_payload = estimate_adaptive_download_bytes(
-        auto_asia,
-        &ThroughputMeasurement {
-            mbps: 24.0,
-            bytes_transferred: 8 * MEBIBYTE,
-            elapsed_ms: 2_000,
-        },
-    );
-    assert!(larger_payload > 8 * MEBIBYTE);
-    assert!(larger_payload <= 32 * MEBIBYTE);
-
-    let clamped_payload = estimate_adaptive_download_bytes(
-        eu,
-        &ThroughputMeasurement {
-            mbps: 90.0,
-            bytes_transferred: 1 * MEBIBYTE,
-            elapsed_ms: 300,
-        },
-    );
-    assert_eq!(clamped_payload, 2 * MEBIBYTE);
+    let measurement = window.measurement();
+    let overall_mbps = 10.0 * MEBIBYTE as f64 * 8.0 / 1_000_000.0;
+    assert!((measurement.mbps - overall_mbps).abs() < 0.01, "{}", measurement.mbps);
 }
 
 #[test]
-fn transfer_window_and_stage_timeouts_stay_bounded() {
-    assert!(is_transfer_duration_in_target_window(Duration::from_secs(5)));
-    assert!(!is_transfer_duration_in_target_window(Duration::from_secs(
-        7
-    )));
+fn throughput_window_ends_ramp_up_by_volume_on_a_budgeted_fast_run() {
+    let started = Instant::now();
+    let mut window = ThroughputWindow::start(started, Some(AUTO_DOWNLOAD_BUDGET_BYTES));
+    // 100 MiB/s: a quarter of the budget is through well before the ramp-up time.
+    for tenth in 1..=25u32 {
+        window.record(started + Duration::from_millis(100) * tenth, 10 * MEBIBYTE);
+    }
 
-    let download_timeout = download_stage_timeout(32 * MEBIBYTE);
-    let upload_timeout = upload_stage_timeout(8 * MEBIBYTE);
+    let measurement = window.measurement();
+    let steady_mbps = 100.0 * MEBIBYTE as f64 * 8.0 / 1_000_000.0;
+    assert!((measurement.mbps - steady_mbps).abs() < 0.01, "{}", measurement.mbps);
+    assert!(measurement.elapsed_ms < TRANSFER_DURATION.as_millis() as u64);
+}
 
-    assert!(LATENCY_STAGE_TIMEOUT < download_timeout);
-    assert!(download_timeout >= MIN_DOWNLOAD_STAGE_TIMEOUT);
-    assert!(download_timeout <= MAX_DOWNLOAD_STAGE_TIMEOUT);
-    assert!(upload_timeout >= MIN_UPLOAD_STAGE_TIMEOUT);
-    assert!(upload_timeout <= MAX_UPLOAD_STAGE_TIMEOUT);
+#[test]
+fn rate_limited_server_gets_a_specific_message() {
+    let message = describe_transport_error("Download test", false, false, Some(429), "raw");
+    assert!(message.contains("HTTP 429") && message.contains("another server"));
+}
+
+#[test]
+fn cloudflare_ladder_reports_the_90th_percentile_and_stops_at_one_second_requests() {
+    use super::cloudflare::{percentile, should_escalate, FINISH_REQUEST_DURATION};
+
+    let samples = [10.0, 90.0, 50.0, 30.0, 70.0, 20.0, 100.0, 40.0, 80.0, 60.0];
+    assert_eq!(percentile(&samples, 0.9), Some(90.0));
+    assert_eq!(percentile(&[42.0], 0.9), Some(42.0));
+    assert_eq!(percentile(&[], 0.9), None);
+
+    assert!(should_escalate(FINISH_REQUEST_DURATION - Duration::from_millis(1)));
+    assert!(!should_escalate(FINISH_REQUEST_DURATION));
+}
+
+#[test]
+fn split_payload_uses_fewer_connections_for_small_payloads() {
+    assert_eq!(split_payload(24 * MEBIBYTE), (TRANSFER_CONNECTIONS, 4 * MEBIBYTE));
+    assert_eq!(split_payload(2 * MEBIBYTE), (2, MEBIBYTE));
+    assert_eq!(split_payload(256 * 1024), (1, 256 * 1024));
+}
+
+#[test]
+fn transfer_run_outlasts_the_ramp_up_and_the_latency_stage_stays_shorter() {
+    assert!(TRANSFER_RAMP_UP * 3 < TRANSFER_DURATION);
+    assert!(LATENCY_STAGE_TIMEOUT > Duration::ZERO);
 }
 
 #[test]

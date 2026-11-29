@@ -1,6 +1,7 @@
 mod latency;
 #[cfg(test)]
 mod tests;
+mod cloudflare;
 mod transfer;
 
 use crate::speed_test_targets::{
@@ -146,7 +147,9 @@ async fn run_speed_test_internal(
     )?;
 
     let download_measurement = transfer::measure_download(client, app, target, download_mb).await?;
-    let upload_bytes = transfer::resolve_upload_bytes(target, download_measurement.bytes_transferred);
+    // A payload size chosen by the user also sizes the upload; otherwise both run on time.
+    let upload_bytes = download_mb
+        .map(|_| transfer::resolve_upload_bytes(target, download_measurement.bytes_transferred));
     let upload_measurement = transfer::measure_upload(client, app, target, upload_bytes).await?;
 
     emit_progress(
@@ -241,6 +244,8 @@ fn build_preflight_message(
 fn build_client() -> Result<Client, String> {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        // HTTP/2 would multiplex the parallel transfers onto one TCP connection.
+        .http1_only()
         .user_agent("SuperRoutePro-SpeedTest/1.0")
         .build()
         .map_err(|error| describe_reqwest_error("Speed test client setup", &error))
@@ -363,6 +368,12 @@ pub(super) fn describe_transport_error(
     if is_connect {
         return format!(
             "{stage} could not reach the test server. Verify the network path and retry."
+        );
+    }
+
+    if status_code == Some(429) {
+        return format!(
+            "{stage} was refused: this test server limits how much one client may transfer (HTTP 429). Wait up to an hour or pick another server."
         );
     }
 

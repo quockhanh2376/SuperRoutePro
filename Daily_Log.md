@@ -5,6 +5,36 @@ Update it after each meaningful work session so the team and NotebookLM stay ali
 
 --------------------------------------------------------------------------------
 
+## 2026-11-29 - Release v10.2.5: Speed Test Measures Fast Links Properly
+
+**Goals**
+- The speed test reported far less than speedtest.net on fast links: one connection, and a download capped at 32 MB that finished in under a second.
+
+**Done**
+- `src-tauri/src/speed_test/transfer.rs`: LibreSpeed targets now use 6 parallel connections per direction for up to 8 seconds. Each connection repeats modest requests (the per-target sizes the servers are known to accept). Connection setup and TCP slow start are left out of the reported rate. A run stops at 256 MB down / 128 MB up even if time is left.
+- `src-tauri/src/speed_test/cloudflare.rs` (new): Cloudflare targets follow Cloudflare's own method (github.com/cloudflare/speedtest): sequential requests of 100 KB, 1 MB, 10 MB, 25 MB, 50 MB, no larger size once a request takes one second, 90th percentile reported.
+- `src-tauri/src/speed_test/mod.rs`: transfers use HTTP/1.1 so parallel requests really use separate TCP connections; HTTP 429 gets its own message (wait up to an hour or pick another server).
+- A payload size chosen by the user still runs as a fixed-size test, split over up to 6 connections.
+- Removed the calibration pass and its helpers; time or the byte budget now ends a run.
+
+**Why Cloudflare Is Measured Differently**
+- The first multi-connection build pulled about 1.4 GB from Cloudflare in one test (862 Mbps down / 595 Mbps up on this machine). Cloudflare then answered this client with HTTP 429 and `Retry-After: 3600`.
+- Cloudflare publishes no allowance for third-party clients of `speed.cloudflare.com`. Its README only describes its own sequential method, so Cloudflare targets now use that method.
+- The client name was not changed to get around the limit.
+
+**Verification**
+- `npm run check`
+- Real runs on this machine (multi-connection): LibreSpeed JP/KR 783 down / 288 up Mbps with the byte budget; LibreSpeed US West 416 / 170 Mbps. Old single-connection engine against Cloudflare Singapore: 350 down / 114-144 up Mbps.
+- New tests: steady-state rate after ramp-up, short-run fallback, ramp-up by volume on budgeted runs, payload split, 90th percentile and the one-second rule, 429 message.
+
+**Not Verified**
+- The Cloudflare-style method has not completed a full run: this IP was still rate limited when it was tried (a cut-off run reported 99 Mbps down, which is why a refusal mid-test is now an error instead of a result).
+- Whether a few Cloudflare tests in a row stay under Cloudflare's limit.
+- The official Cloudflare ladder goes to 100 MB and 250 MB; requests of 100 MB and more returned 403 for this client, so the ladder stops at 50 MB.
+- The speed test modal in the packaged app.
+
+--------------------------------------------------------------------------------
+
 ## 2026-11-29 - Release v10.2.4: Restart Explorer For The Signed-In User
 
 **Goals**
