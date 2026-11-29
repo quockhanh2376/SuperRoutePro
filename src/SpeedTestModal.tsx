@@ -27,6 +27,14 @@ const DEFAULT_PROGRESS: SpeedTestProgress = {
 };
 
 const TAURI_FALLBACK_TARGETS: SpeedTestTargetOption[] = [
+  // Same order as the backend catalog: the first entry is the default.
+  {
+    id: "jp_kr",
+    label: "JP/KR",
+    description: "Fixed Northeast Asia backend pinned to Tokyo, Japan. Use this to compare against Auto Asia without Cloudflare auto-edge routing.",
+    provider: "LibreSpeed (regional fixed backend)",
+    region_label: "JP/KR",
+  },
   {
     id: "auto_asia",
     label: "Auto Asia",
@@ -40,13 +48,6 @@ const TAURI_FALLBACK_TARGETS: SpeedTestTargetOption[] = [
     description: "Cloudflare auto-selects the nearest preferred Australia edge. Use this to compare a southern hemisphere auto path against fixed regional backends.",
     provider: "Cloudflare (Australia auto-edge)",
     region_label: "Australia",
-  },
-  {
-    id: "jp_kr",
-    label: "JP/KR",
-    description: "Fixed Northeast Asia backend pinned to Tokyo, Japan. Use this to compare against Auto Asia without Cloudflare auto-edge routing.",
-    provider: "LibreSpeed (regional fixed backend)",
-    region_label: "JP/KR",
   },
   {
     id: "us_west",

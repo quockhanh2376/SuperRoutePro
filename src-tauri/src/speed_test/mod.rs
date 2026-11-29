@@ -6,7 +6,7 @@ mod transfer;
 
 use crate::speed_test_targets::{
     resolve_speed_test_region_label, resolve_speed_test_target, SpeedTestBackendKind,
-    SpeedTestTarget,
+    SpeedTestTarget, CLOUDFLARE_FALLBACK_TARGET_ID,
 };
 use chrono::Utc;
 use reqwest::Client;
@@ -101,6 +101,36 @@ async fn run_speed_test_internal(
     target_id: Option<&str>,
 ) -> Result<SpeedTestResult, String> {
     let target = resolve_speed_test_target(target_id)?;
+    let error = match run_target(app, download_mb, target).await {
+        Err(error) if target.backend_kind == SpeedTestBackendKind::LibreSpeedRegional => error,
+        result => return result,
+    };
+
+    // LibreSpeed servers are volunteer-run; fall back to Cloudflare rather than show no result.
+    let fallback = resolve_speed_test_target(Some(CLOUDFLARE_FALLBACK_TARGET_ID))?;
+    emit_progress(
+        app,
+        "preflight",
+        4.0,
+        0.0,
+        format!(
+            "{} failed ({error}). Switching to {}...",
+            target.target_label, fallback.target_label
+        ),
+    )?;
+    run_target(app, download_mb, fallback).await.map_err(|fallback_error| {
+        format!(
+            "{} failed: {error} Fallback {} also failed: {fallback_error}",
+            target.target_label, fallback.target_label
+        )
+    })
+}
+
+async fn run_target(
+    app: Option<&AppHandle>,
+    download_mb: Option<u32>,
+    target: SpeedTestTarget,
+) -> Result<SpeedTestResult, String> {
     let client = shared_client()?;
     let target_context = fetch_target_context(client, target).await.ok();
     let route_fit = resolve_speed_test_route_fit(

@@ -2,7 +2,10 @@
 
 use serde::Serialize;
 
-pub const DEFAULT_SPEED_TEST_TARGET_ID: &str = "auto_asia";
+// LibreSpeed first: Cloudflare blocks a public IP for an hour after a few tests, and an office
+// shares one public IP, so Cloudflare is the fallback rather than the default.
+pub const DEFAULT_SPEED_TEST_TARGET_ID: &str = "jp_kr";
+pub const CLOUDFLARE_FALLBACK_TARGET_ID: &str = "auto_asia";
 
 const PREFERRED_ASIA_COLOS: [&str; 38] = [
     "SIN", "KUL", "BKK", "CGK", "DPS", "SUB", "SGN", "HAN", "PNH", "RGN", "VTE", "MNL", "HKG",
@@ -51,7 +54,7 @@ pub struct SpeedTestCatalogEntry {
 
 const AUTO_ASIA_TARGET: SpeedTestTarget = SpeedTestTarget {
     backend_kind: SpeedTestBackendKind::CloudflareAutoEdge,
-    id: DEFAULT_SPEED_TEST_TARGET_ID,
+    id: CLOUDFLARE_FALLBACK_TARGET_ID,
     target_label: "Auto Asia",
     description: "Cloudflare auto-selects the nearest preferred Asia edge. Use this as the route-aware baseline close to the current network path.",
     provider_label: "Cloudflare (Asia auto-edge)",
@@ -149,10 +152,11 @@ const EU_TARGET: SpeedTestTarget = SpeedTestTarget {
     max_upload_bytes: 512 * 1024,
 };
 
+// The first entry is what the app selects by default.
 const SPEED_TEST_TARGETS: [SpeedTestTarget; 5] = [
+    JP_KR_TARGET,
     AUTO_ASIA_TARGET,
     AUTO_AU_TARGET,
-    JP_KR_TARGET,
     US_WEST_TARGET,
     EU_TARGET,
 ];
@@ -204,13 +208,13 @@ mod tests {
             .map(|target| target.id.as_str())
             .collect::<Vec<_>>();
 
-        assert_eq!(ids, vec!["auto_asia", "auto_au", "jp_kr", "us_west", "eu"]);
-        assert_eq!(targets[0].provider, "Cloudflare (Asia auto-edge)");
-        assert_eq!(targets[1].provider, "Cloudflare (Australia auto-edge)");
-        assert_eq!(targets[0].region_label, "Asia");
-        assert_eq!(targets[1].region_label, "Australia");
-        assert_eq!(targets[2].region_label, "JP/KR");
-        assert!(targets[2].description.contains("Tokyo"));
+        assert_eq!(ids, vec!["jp_kr", "auto_asia", "auto_au", "us_west", "eu"]);
+        assert_eq!(targets[1].provider, "Cloudflare (Asia auto-edge)");
+        assert_eq!(targets[2].provider, "Cloudflare (Australia auto-edge)");
+        assert_eq!(targets[1].region_label, "Asia");
+        assert_eq!(targets[2].region_label, "Australia");
+        assert_eq!(targets[0].region_label, "JP/KR");
+        assert!(targets[0].description.contains("Tokyo"));
         assert!(targets[3].description.contains("Los Angeles"));
         assert!(targets[4].description.contains("London"));
     }
@@ -219,9 +223,15 @@ mod tests {
     fn resolve_speed_test_target_defaults_and_rejects_unknown_values() {
         let default_target =
             resolve_speed_test_target(None).expect("default target should resolve");
-        assert_eq!(default_target.id, "auto_asia");
+        assert_eq!(default_target.id, "jp_kr");
         assert_eq!(
             default_target.backend_kind,
+            SpeedTestBackendKind::LibreSpeedRegional
+        );
+        assert_eq!(
+            resolve_speed_test_target(Some(super::CLOUDFLARE_FALLBACK_TARGET_ID))
+                .expect("fallback target should resolve")
+                .backend_kind,
             SpeedTestBackendKind::CloudflareAutoEdge
         );
 
@@ -245,7 +255,8 @@ mod tests {
 
     #[test]
     fn resolve_speed_test_region_label_uses_preferred_region_when_available() {
-        let auto_asia = resolve_speed_test_target(None).expect("default target should resolve");
+        let auto_asia =
+            resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve");
         let eu_target = resolve_speed_test_target(Some("eu")).expect("eu target should resolve");
 
         assert_eq!(resolve_speed_test_region_label(auto_asia), "Asia");

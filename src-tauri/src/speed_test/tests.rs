@@ -20,7 +20,7 @@ use super::{
 
 #[test]
 fn sanitize_download_mb_respects_target_profiles() {
-    let auto_asia = resolve_speed_test_target(None).expect("default target should resolve");
+    let auto_asia = resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve");
     let auto_au =
         resolve_speed_test_target(Some("auto_au")).expect("auto_au target should resolve");
     let jp_kr = resolve_speed_test_target(Some("jp_kr")).expect("jp_kr target should resolve");
@@ -199,7 +199,7 @@ fn ensure_bytes_transferred_rejects_empty_payloads() {
 #[test]
 fn resolve_speed_test_server_label_uses_resolved_edge_when_available() {
     let label = resolve_speed_test_server_label(
-        resolve_speed_test_target(None).expect("default target should resolve"),
+        resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve"),
         Some(&SpeedTestTargetContext {
             public_ip: Some("203.0.113.7".to_string()),
             trace: Some(SpeedTestTraceMetadata {
@@ -215,7 +215,7 @@ fn resolve_speed_test_server_label_uses_resolved_edge_when_available() {
 #[test]
 fn resolve_speed_test_server_label_falls_back_when_trace_metadata_is_missing() {
     let label = resolve_speed_test_server_label(
-        resolve_speed_test_target(None).expect("default target should resolve"),
+        resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve"),
         None,
     );
 
@@ -225,7 +225,7 @@ fn resolve_speed_test_server_label_falls_back_when_trace_metadata_is_missing() {
 #[test]
 fn resolve_speed_test_server_label_marks_non_asia_edges_as_global_fallback() {
     let label = resolve_speed_test_server_label(
-        resolve_speed_test_target(None).expect("default target should resolve"),
+        resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve"),
         Some(&SpeedTestTargetContext {
             public_ip: Some("203.0.113.7".to_string()),
             trace: Some(SpeedTestTraceMetadata {
@@ -257,7 +257,7 @@ fn resolve_speed_test_server_label_keeps_fixed_regional_backend_names() {
 #[test]
 fn resolve_speed_test_provider_label_surfaces_backend_policy() {
     let provider = resolve_speed_test_provider_label(
-        resolve_speed_test_target(None).expect("default target should resolve"),
+        resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve"),
     );
     let auto_au_provider = resolve_speed_test_provider_label(
         resolve_speed_test_target(Some("auto_au")).expect("auto_au target should resolve"),
@@ -273,7 +273,7 @@ fn resolve_speed_test_provider_label_surfaces_backend_policy() {
 
 #[test]
 fn resolve_speed_test_route_fit_distinguishes_preferred_fallback_and_pending() {
-    let target = resolve_speed_test_target(None).expect("default target should resolve");
+    let target = resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve");
 
     assert_eq!(
         resolve_speed_test_route_fit(
@@ -305,7 +305,7 @@ fn resolve_speed_test_route_fit_distinguishes_preferred_fallback_and_pending() {
 
 #[test]
 fn is_preferred_colo_accepts_common_edge_codes() {
-    let target = resolve_speed_test_target(None).expect("default target should resolve");
+    let target = resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve");
 
     assert!(is_preferred_colo(target, "SIN"));
     assert!(is_preferred_colo(target, "SGN"));
@@ -330,7 +330,7 @@ fn describe_latency_probe_failure_mentions_threshold_and_last_error() {
 
 #[test]
 fn request_builders_use_backend_specific_semantics() {
-    let auto_asia = resolve_speed_test_target(None).expect("default target should resolve");
+    let auto_asia = resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve");
     let jp_kr = resolve_speed_test_target(Some("jp_kr")).expect("jp_kr target should resolve");
 
     assert_eq!(
@@ -353,7 +353,7 @@ fn request_builders_use_backend_specific_semantics() {
 
 #[test]
 fn resolve_upload_bytes_respects_per_target_caps() {
-    let auto_asia = resolve_speed_test_target(None).expect("default target should resolve");
+    let auto_asia = resolve_speed_test_target(Some("auto_asia")).expect("auto_asia should resolve");
     let eu = resolve_speed_test_target(Some("eu")).expect("eu target should resolve");
 
     assert_eq!(

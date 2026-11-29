@@ -5,6 +5,31 @@ Update it after each meaningful work session so the team and NotebookLM stay ali
 
 --------------------------------------------------------------------------------
 
+## 2026-11-29 - Release v10.2.6: LibreSpeed Tokyo By Default, Cloudflare As Fallback
+
+**Goals**
+- In v10.2.5 the default Cloudflare target failed with HTTP 429 in the app. Cloudflare had blocked the office's public IPv4 for every client, not only this app.
+
+**Done**
+- `src-tauri/src/speed_test_targets.rs`: the default target is now LibreSpeed JP/KR (Tokyo, `jp_kr`), listed first so the UI selects it. `CLOUDFLARE_FALLBACK_TARGET_ID` = `auto_asia`.
+- `src-tauri/src/speed_test/mod.rs`: when a LibreSpeed target fails, the test reports the failure in progress and runs again on Cloudflare Auto Asia. If both fail, one message gives both reasons. A Cloudflare target chosen by hand is not redirected.
+- `src/SpeedTestModal.tsx`: fallback catalog in the same order as the backend.
+
+**Findings**
+- Cloudflare blocked IPv4 `1.53.27.156` for requests of 10 MB and more, for any client name, with `Retry-After` about one hour; small requests and the machine's IPv6 were not blocked. The block started about 13:56, after one full Cloudflare-method test (~366 MB at 13:34) and the owner's test in the app.
+- An office shares one public IP, so one block stops every machine there, browsers included.
+- LibreSpeed's public server list (librespeed.org, 23 servers) has one server in Asia: Tokyo. None in Singapore or Hong Kong. From the office: Cloudflare Singapore 78 ms, LibreSpeed Tokyo 91 ms, Los Angeles 189 ms, Frankfurt 221 ms.
+
+**Verification**
+- `npm run check`
+- Real run on the new default (JP/KR): 640 Mbps down / 438 Mbps up, 92 ms ping.
+
+**Not Verified**
+- The switch to Cloudflare has not run for real: LibreSpeed cannot be made to fail on purpose without changing code, and it has no unit test because it needs the network.
+- When the fallback is used, the target picker still shows JP/KR; only the provider line shows Cloudflare.
+
+--------------------------------------------------------------------------------
+
 ## 2026-11-29 - Release v10.2.5: Speed Test Measures Fast Links Properly
 
 **Goals**
