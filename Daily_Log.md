@@ -5,6 +5,46 @@ Update it after each meaningful work session so the team and NotebookLM stay ali
 
 --------------------------------------------------------------------------------
 
+## 2026-11-29 - Release v10.2.2: 1-Hour Repair Mode Limit With Countdown, Network-Aware Persist Startup
+
+**Goals**
+- A technician unlocks Repair Mode on a standard user's machine; the admin rights must not stay available indefinitely after the technician leaves.
+- A laptop configured at the office must keep working on other networks (home) and get the office routes back when it returns.
+
+**Done**
+- `src-tauri/src/repair_session.rs`: an unlocked session expires 60 minutes after unlock (`REPAIR_SESSION_TTL`). Past the deadline `status()` reports locked, so every privileged action is refused.
+- `src-tauri/src/repair_broker_main.rs`: the elevated broker exits when the session reports locked, so the limit is enforced on the elevated side and cannot be extended from the UI.
+- `src-tauri/src/repair_protocol.rs`: `RepairSessionStatus.expires_in_secs` (optional, `serde(default)`).
+- `src/hooks/useRepairMode.ts`, `src/App.tsx`, `src/repairModeModel.ts`: the Lock button shows the remaining time (`Lock 59:59`); at zero the app locks itself and reports it in the status bar.
+- `src-tauri/src/route_persist.rs`: `PersistConfig.network` holds a fingerprint of the network the config was saved on (gateway IP + gateway MAC).
+- `src-tauri/src/persist_startup.rs`: the fingerprint is captured on every save.
+- `src-tauri/src/route_monitor.rs`, `src-tauri/src/route_service_main.rs`: the route service and the in-app watcher only apply or repair routes while the saved gateway answers with the saved MAC. Elsewhere they do nothing and Windows defaults stay in place.
+- `src-tauri/src/win32_net.rs`: `resolve_mac_address()` via `SendARP`, skipped when the address is not on a connected subnet.
+
+**Why Persist Needed This**
+- Before, the service retried the office config every 8 seconds on any network. With a saved WAN gateway that meant deleting and restoring the default route every 8 seconds at home, and on a home network with the same subnet but a different gateway address the office default route was applied and internet was lost.
+
+**Verification**
+- `npm run check`
+- Gateway MAC from `resolve_mac_address` matches `arp -a` on this machine; off-subnet lookups return in 0 ms, an unanswered on-subnet address takes about 3 s.
+- New tests: session expiry (`repair_session`), fingerprint match/mismatch and fallback gateway (`route_monitor`), countdown formatting and Lock button label (Node).
+
+**Notes And Decisions**
+- Extending an unlocked session requires unlocking again through UAC. Closing the app or pressing Lock still ends the session immediately.
+- The fingerprint gateway is the WAN gateway, otherwise the first custom-route gateway.
+- Configs saved before this version have no fingerprint and keep the old behavior until they are saved again while on the office network.
+- If the gateway does not answer ARP at save time, no fingerprint is stored and the old behavior applies; the app does not warn about this yet.
+- Replacing the office router changes the MAC, so the config must be saved again.
+- On this machine Kaspersky blocked freshly built `SuperRouteRepairBroker.exe` from starting until `src-tauri\target` and `D:\srptgt-test` were excluded. Not confirmed whether it would also block the shipped, unsigned broker on user machines.
+
+**Not Verified**
+- No manual run of the packaged app; the countdown and auto-lock were not watched for a full hour.
+- Not tested by moving a machine between two real networks. Removal of the office routes after leaving relies on Windows dropping routes when the adapter disconnects.
+
+**Next Steps**
+- Auto-unlock once right after install (installer hands its elevation to the first app launch), still pending.
+- Warn in the UI when a config is saved without a network fingerprint.
+
 ## 2026-11-29 - Release v10.2.1: Native IP Helper Snapshot, Registry Bloatware Scan, Empty-MAC Fix
 
 **Goals**
