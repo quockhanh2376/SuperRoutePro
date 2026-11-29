@@ -42,6 +42,7 @@ interface RightToolsPanelProps {
   onDisplayDnsCache: () => void;
   onResetWinHttpProxy: () => void;
   onRestartAdapters: () => void;
+  onRestartExplorer: () => void;
   onOpenIpScanModal: () => void;
   onDiagHostChange: (value: string) => void;
   onDiagPortChange: (value: string) => void;
@@ -76,6 +77,7 @@ export function RightToolsPanel({
   onDisplayDnsCache,
   onResetWinHttpProxy,
   onRestartAdapters,
+  onRestartExplorer,
   onOpenIpScanModal,
   onDiagHostChange,
   onDiagPortChange,
@@ -196,6 +198,14 @@ export function RightToolsPanel({
             tone="system"
             compact
             disabled={!machineRepairEnabled}
+          />
+          <ToolBtn
+            icon={RefreshCw}
+            label="Restart Explorer"
+            desc="Fix frozen taskbar or Start"
+            onClick={onRestartExplorer}
+            tone="system"
+            compact
           />
           <ToolBtn
             icon={Search}

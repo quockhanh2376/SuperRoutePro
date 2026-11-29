@@ -588,6 +588,10 @@ fn contains_disallowed_shell_metacharacters(command: &str) -> bool {
 }
 
 pub fn run_network_command_blocking(command: String) -> Result<CommandResult, String> {
+    // Not a shell command: handled in-process so it works for standard users without PowerShell.
+    if command.trim() == crate::explorer_restart::RESTART_EXPLORER_COMMAND {
+        return crate::explorer_restart::restart_explorer_blocking();
+    }
     validate_network_command(&command)?;
     let trimmed_command = command.trim().to_string();
 

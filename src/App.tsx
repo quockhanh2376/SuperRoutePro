@@ -692,6 +692,14 @@ export default function App({ overrides }: AppProps = {}) {
     );
   }, [executeRepairAction, openConfirm]);
 
+  const handleRestartExplorer = useCallback(() => {
+    openConfirm(
+      "Restart Explorer",
+      "Restart the taskbar, Start menu and desktop for the signed-in user? Open File Explorer windows will close.",
+      () => executeNetCmd("restart explorer", "Restart Explorer"),
+    );
+  }, [executeNetCmd, openConfirm]);
+
   const handleNslookupTest = useCallback(async () => {
     const host = sanitizeHostToken(diagnosticsInputs.host) || "google.com";
     const dns = sanitizeDnsToken(diagnosticsInputs.dnsServer) || "8.8.8.8";
@@ -1077,6 +1085,7 @@ export default function App({ overrides }: AppProps = {}) {
           onDisplayDnsCache={handleDisplayDnsCache}
           onResetWinHttpProxy={handleResetWinHttpProxy}
           onRestartAdapters={handleRestartAdapters}
+          onRestartExplorer={handleRestartExplorer}
           onOpenIpScanModal={handleOpenIpScanModal}
           onDiagHostChange={handleDiagHostChange}
           onDiagPortChange={handleDiagPortChange}

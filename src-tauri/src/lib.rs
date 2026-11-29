@@ -22,6 +22,7 @@ pub mod route_monitor;
 pub mod route_persist;
 pub mod route_service_control;
 mod route_watcher;
+mod explorer_restart;
 mod speed_test;
 mod speed_test_targets;
 pub mod win32_consts;
